@@ -84,7 +84,7 @@ impl CodebookLibrary {
         let table_offset_bytes = [data[len - 4], data[len - 3], data[len - 2], data[len - 1]];
         let table_offset = u32::from_le_bytes(table_offset_bytes) as usize;
 
-        if table_offset >= len {
+        if table_offset > len - 4 {
             return Err(WemError::parse("invalid codebook library offset table"));
         }
 
@@ -115,6 +115,11 @@ impl CodebookLibrary {
             offsets.push(offset);
         }
 
+        // In ww2ogg libraries the trailing table pointer doubles as the
+        // end of the last book. Some generators repeat that end offset.
+        if !offsets.is_empty() && offsets.last().copied() != Some(table_offset) {
+            offsets.push(table_offset);
+        }
         validate_offsets(&offsets, table_offset)?;
         Ok(Self {
             storage: CodebookStorage::Packed {
@@ -186,6 +191,7 @@ impl CodebookLibrary {
         let dimensions = input.read_bits(4)?;
         let entries = input.read_bits(14)?;
 
+        validate_shape(entries, dimensions)?;
         // OUT: 24 bit identifier, 16 bit dimensions, 24 bit entry count
         output.write_bits(0x564342, 24); // "BCV"
         output.write_bits(dimensions, 16);
@@ -207,20 +213,7 @@ impl CodebookLibrary {
         output.write_bits(ordered, 1);
 
         if ordered != 0 {
-            let initial_length = input.read_bits(5)?;
-            output.write_bits(initial_length, 5);
-
-            let mut current_entry = 0u32;
-            while current_entry < entries {
-                let num_bits = ilog(entries - current_entry);
-                let number = input.read_bits(num_bits)?;
-                output.write_bits(number, num_bits);
-                current_entry += number;
-            }
-
-            if current_entry > entries {
-                return Err(WemError::parse("current_entry out of range"));
-            }
+            ordered_lengths(input, entries, Some(output))?;
         } else {
             // IN: 3 bit codeword length length, 1 bit sparse flag
             let codeword_length_length = input.read_bits(3)?;
@@ -257,7 +250,9 @@ impl CodebookLibrary {
         // OUT: 4 bit lookup type
         output.write_bits(lookup_type, 4);
 
-        self.handle_lookup_table(input, output, entries, dimensions, lookup_type, true)?;
+        if lookup_type == 1 {
+            self.copy_lookup(input, output, entries, dimensions)?;
+        }
 
         // Check size if specified
         if let Some(size) = codebook_size
@@ -272,42 +267,99 @@ impl CodebookLibrary {
         Ok(())
     }
 
-    fn handle_lookup_table<B: BitRead>(
+    fn copy_lookup<B: BitRead>(
         &self,
         input: &mut B,
         output: &mut BitWriter,
         entries: u32,
         dimensions: u32,
-        lookup_type: u32,
-        is_rebuild: bool,
     ) -> WemResult<()> {
-        if lookup_type == 1 {
-            let min = input.read_bits(32)?;
-            let max = input.read_bits(32)?;
-            let value_length = input.read_bits(4)?;
-            let sequence_flag = input.read_bits(1)?;
-            output.write_bits(min, 32);
-            output.write_bits(max, 32);
-            output.write_bits(value_length, 4);
-            output.write_bits(sequence_flag, 1);
+        let min = input.read_bits(32)?;
+        let max = input.read_bits(32)?;
+        let value_length = input.read_bits(4)?;
+        let sequence_flag = input.read_bits(1)?;
+        output.write_bits(min, 32);
+        output.write_bits(max, 32);
+        output.write_bits(value_length, 4);
+        output.write_bits(sequence_flag, 1);
 
-            let quantvals = book_map_type1_quantvals(entries, dimensions);
-            for _ in 0..quantvals {
-                let val = input.read_bits((value_length + 1) as u8)?;
-                output.write_bits(val, (value_length + 1) as u8);
-            }
-        } else if lookup_type == 2 {
-            if !is_rebuild {
-                return Err(WemError::parse("didn't expect lookup type 2"));
-            } else {
-                return Err(WemError::parse("invalid lookup type"));
-            }
-        } else if lookup_type != 0 {
-            return Err(WemError::parse("invalid lookup type"));
+        let quantvals = book_map_type1_quantvals(entries, dimensions);
+        for _ in 0..quantvals {
+            let val = input.read_bits((value_length + 1) as u8)?;
+            output.write_bits(val, (value_length + 1) as u8);
         }
-
         Ok(())
     }
+}
+
+fn validate_shape(entries: u32, dimensions: u32) -> WemResult<()> {
+    if entries == 0 || dimensions == 0 {
+        return Err(WemError::codebook("zero codebook entries or dimensions"));
+    }
+    Ok(())
+}
+
+fn ordered_lengths<B: BitRead>(
+    input: &mut B,
+    entries: u32,
+    mut output: Option<&mut BitWriter>,
+) -> WemResult<()> {
+    let initial = input.read_bits(5)?;
+    if let Some(writer) = &mut output {
+        writer.write_bits(initial, 5);
+    }
+    let mut remaining = entries;
+    // Zero counts are legal gaps. Even those advance the codeword length.
+    for _ in initial..32 {
+        let width = ilog(remaining);
+        let count = input.read_bits(width)?;
+        if let Some(writer) = &mut output {
+            writer.write_bits(count, width);
+        }
+        remaining = remaining
+            .checked_sub(count)
+            .ok_or_else(|| WemError::codebook("ordered codebook run exceeds entry count"))?;
+        if remaining == 0 {
+            return Ok(());
+        }
+    }
+    Err(WemError::codebook("ordered codeword length exceeds 32"))
+}
+
+/// Walk native Vorbis codebooks even when they can be copied verbatim.
+pub(super) fn validate_full_setup(payload: &[u8]) -> WemResult<()> {
+    let mut input = BitSliceReader::new(payload);
+    let count = input.read_bits(8)? + 1;
+    for _ in 0..count {
+        if input.read_bits(24)? != 0x564342 {
+            return Err(WemError::codebook("invalid Vorbis codebook signature"));
+        }
+        let dimensions = input.read_bits(16)?;
+        let entries = input.read_bits(24)?;
+        validate_shape(entries, dimensions)?;
+        if input.read_bit()? {
+            ordered_lengths(&mut input, entries, None)?;
+        } else if input.read_bit()? {
+            for _ in 0..entries {
+                if input.read_bit()? {
+                    input.skip(5)?;
+                }
+            }
+        } else {
+            input.skip(u64::from(entries) * 5)?;
+        }
+        let lookup = input.read_bits(4)?;
+        let values = match lookup {
+            0 => continue,
+            1 => u64::from(book_map_type1_quantvals(entries, dimensions)),
+            2 => u64::from(entries) * u64::from(dimensions),
+            _ => return Err(WemError::codebook("invalid Vorbis lookup type")),
+        };
+        input.skip(64)?;
+        let width = input.read_bits(4)? + 1;
+        input.skip(1 + values * u64::from(width))?;
+    }
+    Ok(())
 }
 
 fn validate_offsets(offsets: &[usize], data_len: usize) -> WemResult<()> {
@@ -329,7 +381,7 @@ fn validate_offsets(offsets: &[usize], data_len: usize) -> WemResult<()> {
             "last packed codebook offset does not match data length",
         ));
     }
-    if offsets.windows(2).any(|pair| pair[0] > pair[1]) {
+    if offsets.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(WemError::codebook(
             "packed codebook offsets are not monotonic",
         ));
@@ -379,5 +431,54 @@ mod tests {
         let mut data = vec![0u8; 8];
         data[4] = 100;
         assert!(CodebookLibrary::from_bytes(&data).is_err());
+        for offset in 5..8 {
+            data[4] = offset;
+            assert!(CodebookLibrary::from_bytes(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn rebuilds_all_embedded_codebooks_and_the_final_packed_entry() {
+        for library in [CodebookLibrary::aotuv_603(), CodebookLibrary::standard()] {
+            let mut packed = Vec::new();
+            let mut offsets = Vec::new();
+            for id in 0..library.len() {
+                offsets.push(packed.len() as u32);
+                packed.extend_from_slice(library.get_codebook(id).unwrap());
+                library.rebuild(id, &mut BitWriter::new()).unwrap();
+            }
+            offsets.push(packed.len() as u32);
+            for offset in offsets {
+                packed.extend_from_slice(&offset.to_le_bytes());
+            }
+            let restored = CodebookLibrary::from_bytes(&packed).unwrap();
+            assert_eq!(restored.len(), library.len());
+            let last = library.len() - 1;
+            assert_eq!(
+                restored.get_codebook(last).unwrap(),
+                library.get_codebook(last).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_dimensions_entries_and_overlong_ordered_runs() {
+        for (dims, entries) in [(1, 0), (0, 1), (1, 1)] {
+            let mut bits = BitWriter::new();
+            bits.write_bits(dims, 4);
+            bits.write_bits(entries, 14);
+            bits.write_bits(1, 1);
+            bits.write_bits(31, 5);
+            bits.write_bits(0, 1);
+            let payload = bits.into_inner();
+            let result = CodebookLibrary::standard()
+                .rebuild_from_reader(&mut BitSliceReader::new(&payload), &mut BitWriter::new());
+            assert!(matches!(result, Err(WemError::Codebook { .. })));
+        }
+        assert!(matches!(
+            validate_full_setup(b"\0BCV\0\0\x01\0\0"),
+            Err(WemError::Codebook { .. })
+        ));
+        assert!(validate_full_setup(b"\0BCV\x01\0\xff\xff\xff\0").is_err());
     }
 }

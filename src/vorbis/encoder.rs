@@ -40,6 +40,7 @@ impl<R: Read + Seek> VorbisWemEncoder<R> {
             .unwrap_or(&setup.data);
         let setup_size = u16::try_from(setup_payload.len())
             .map_err(|_| WemError::size_overflow("Vorbis setup packet"))?;
+        super::codebook::validate_full_setup(setup_payload)?;
 
         output.write_all(b"RIFF")?;
         let riff_size_position = output.stream_position()?;

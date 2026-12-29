@@ -1,7 +1,7 @@
 //! Pure Rust readers, writers, and converters for Audiokinetic Wwise WEM audio.
 //!
-//! The crate can inspect WEM metadata, convert Wwise Vorbis to and from Ogg
-//! Vorbis, wrap PCM/ADPCM/AAC inputs, and decode supported WEM streams to WAV.
+//! Inspect WEM metadata, convert Vorbis and Opus streams to and from Ogg,
+//! encode PCM, PTADPCM, Wwise IMA and Opus from WAV, wrap AAC, or decode to WAV.
 
 pub mod container;
 pub mod error;
@@ -12,6 +12,8 @@ mod aac;
 mod adpcm;
 #[cfg(feature = "vorbis")]
 mod bit_stream;
+#[cfg(feature = "opus")]
+mod opus;
 #[cfg(feature = "wav")]
 mod pcm;
 #[cfg(feature = "transcode")]
@@ -19,10 +21,7 @@ mod transcode;
 #[cfg(feature = "vorbis")]
 mod vorbis;
 
-pub use container::{
-    RiffEndian, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_PCM, WWISE_FORMAT_AAC, WWISE_FORMAT_IMA_ADPCM,
-    WWISE_FORMAT_VORBIS, WemChunk, WemChunks, WemCodec, WemMetadata, WemReader, inspect_wem,
-};
+pub use container::*;
 pub use error::{WemError, WemResult};
 #[cfg(feature = "vorbis")]
 pub use vorbis::{
@@ -34,7 +33,9 @@ pub use aac::probe_aac_file;
 #[cfg(feature = "aac")]
 pub use aac::{AacMetadata, AacWemEncoder, extract_wem_aac, probe_aac_bytes, probe_aac_metadata};
 #[cfg(feature = "wav")]
-pub use adpcm::AdpcmWemEncoder;
+pub use adpcm::{AdpcmFormat, AdpcmWemEncoder};
+#[cfg(feature = "opus")]
+pub use opus::{OpusWemDecoder, encode_ogg_opus_to_wem, encode_wav_to_opus_wem};
 #[cfg(feature = "wav")]
 pub use pcm::PcmWemEncoder;
 #[cfg(feature = "transcode")]

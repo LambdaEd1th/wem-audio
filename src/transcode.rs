@@ -1,4 +1,3 @@
-use crate::adpcm::AdpcmParams;
 use crate::container::{WemCodec, WemReader};
 use crate::error::{WemError, WemResult};
 use crate::pcm::PcmParams;
@@ -77,18 +76,10 @@ where
                 decode_ogg_to_wav(Cursor::new(ogg), output)
             }
         }
-        WemCodec::ImaAdpcm => crate::adpcm::process_adpcm(
-            reader.into_inner(),
-            output,
-            AdpcmParams {
-                channels: metadata.channels,
-                sample_rate: metadata.sample_rate,
-                block_align: metadata.block_align,
-                is_little_endian: metadata.endian.is_little(),
-                data_offset: metadata.data_offset,
-                data_size,
-            },
-        ),
+        WemCodec::ImaAdpcm | WemCodec::PtAdpcm => crate::adpcm::decode(reader, output),
+        WemCodec::Opus | WemCodec::OpusNx | WemCodec::OpusOgg => {
+            crate::OpusWemDecoder::from_reader(reader)?.decode_to_wav(output)
+        }
         WemCodec::Aac => crate::aac::decode_aac_to_wav(
             reader.into_inner(),
             output,

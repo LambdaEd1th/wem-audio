@@ -117,6 +117,18 @@ impl<'a> BitSliceReader<'a> {
         self.byte_pos as u64 * 8 + self.bit_pos as u64
     }
 
+    /// Advance only when the complete field fits in this packet.
+    pub fn skip(&mut self, bits: u64) -> WemResult<()> {
+        let end = self
+            .total_bits_read()
+            .checked_add(bits)
+            .filter(|&end| end <= self.data.len() as u64 * 8)
+            .ok_or_else(|| WemError::end_of_stream("reading Vorbis packet"))?;
+        self.byte_pos = (end / 8) as usize;
+        self.bit_pos = (end % 8) as u8;
+        Ok(())
+    }
+
     /// Read a single bit.
     pub fn read_bit(&mut self) -> WemResult<bool> {
         if self.byte_pos >= self.data.len() {
@@ -136,6 +148,23 @@ impl<'a> BitSliceReader<'a> {
 }
 
 impl BitRead for BitSliceReader<'_> {
+    fn read_bits(&mut self, count: u8) -> WemResult<u32> {
+        if count > 32 {
+            return Err(WemError::parse("Vorbis bit field exceeds 32 bits"));
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let start = self.byte_pos;
+        let shift = self.bit_pos;
+        self.skip(u64::from(count))?;
+        // A 32-bit field can straddle up to five bytes.
+        let n = usize::from((count + shift).div_ceil(8));
+        let mut bytes = [0; 8];
+        bytes[..n].copy_from_slice(&self.data[start..start + n]);
+        Ok(((u64::from_le_bytes(bytes) >> shift) & ((1_u64 << count) - 1)) as u32)
+    }
+
     fn read_bit(&mut self) -> WemResult<bool> {
         BitSliceReader::read_bit(self)
     }
@@ -149,6 +178,33 @@ impl BitRead for BitSliceReader<'_> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn slice_reads_are_atomic_and_round_trip_unaligned_fields() {
+        let mut writer = crate::bit_stream::BitWriter::new();
+        let fields = [
+            (5, 3),
+            (0, 0),
+            (u32::MAX, 32),
+            (0x42, 7),
+            (0x123456, 24),
+            (0, 6),
+        ];
+        for (value, width) in fields {
+            writer.write_bits(value, width);
+        }
+        let bytes = writer.into_inner();
+        let mut reader = BitSliceReader::new(&bytes);
+        for (value, width) in fields {
+            let position = reader.total_bits_read();
+            assert!(reader.read_bits(33).is_err());
+            assert_eq!(reader.total_bits_read(), position);
+            assert_eq!(reader.read_bits(width).unwrap(), value);
+        }
+        assert_eq!(reader.read_bits(0).unwrap(), 0);
+        assert!(reader.read_bits(1).is_err());
+        assert_eq!(reader.total_bits_read(), 72);
+    }
 
     #[test]
     fn test_read_bits_lsb_first() {

@@ -1,4 +1,4 @@
-use super::{RiffEndian, WemChunk, WemChunks, WemCodec, WemMetadata};
+use super::{RiffEndian, WWISE_FORMAT_IMA_ADPCM, WemChunk, WemChunks, WemCodec, WemMetadata};
 use crate::error::{WemError, WemResult};
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -71,6 +71,8 @@ impl<R: Read + Seek> WemReader<R> {
                 b"cue " if chunks.cue.is_none() => chunks.cue = Some(chunk),
                 b"LIST" if chunks.list.is_none() => chunks.list = Some(chunk),
                 b"smpl" if chunks.smpl.is_none() => chunks.smpl = Some(chunk),
+                b"seek" if chunks.seek.is_none() => chunks.seek = Some(chunk),
+                b"meta" if chunks.meta.is_none() => chunks.meta = Some(chunk),
                 _ => {}
             }
 
@@ -109,9 +111,22 @@ impl<R: Read + Seek> WemReader<R> {
             ));
         }
 
+        let mut codec = WemCodec::from_format_tag(format_tag);
+        if format_tag == WWISE_FORMAT_IMA_ADPCM && channels.checked_mul(260) == Some(block_align) {
+            codec = WemCodec::PtAdpcm;
+        }
+        // Some streamed PCMEX headers wrap a standard Ogg Opus payload.
+        if codec == WemCodec::ExtensiblePcm && data.is_truncated() && data.size() >= 36 {
+            let mut prefix = [0; 36];
+            read_chunk_exact_from(&mut input, data, 0, &mut prefix)?;
+            if prefix.starts_with(b"OggS") && &prefix[28..] == b"OpusHead" {
+                codec = WemCodec::OpusOgg;
+            }
+        }
         let metadata = WemMetadata {
             endian,
-            codec: WemCodec::from_format_tag(format_tag),
+            format_tag,
+            codec,
             channels,
             sample_rate,
             average_bytes_per_second,
@@ -215,6 +230,8 @@ fn chunk_name(id: [u8; 4]) -> &'static str {
         b"cue " => "cue ",
         b"LIST" => "LIST",
         b"smpl" => "smpl",
+        b"seek" => "seek",
+        b"meta" => "meta",
         _ => "unknown",
     }
 }

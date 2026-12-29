@@ -1,3 +1,5 @@
+#![cfg(feature = "transcode")]
+
 use std::fs::File;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -167,7 +169,10 @@ fn decodes_real_wwise_adpcm_when_sample_is_configured() {
         return;
     };
     let metadata = inspect_wem(&mut File::open(&path).unwrap()).unwrap();
-    assert_eq!(metadata.codec, WemCodec::ImaAdpcm);
+    assert!(matches!(
+        metadata.codec,
+        WemCodec::PtAdpcm | WemCodec::ImaAdpcm
+    ));
 
     let mut wav = Cursor::new(Vec::new());
     decode_wem_to_wav(

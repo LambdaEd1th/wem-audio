@@ -19,23 +19,17 @@ impl BitWriter {
         }
     }
 
-    pub fn write_bit(&mut self, bit: bool) {
-        if bit {
-            self.bit_buffer |= 1 << self.bits_stored;
-        }
-        self.bits_stored += 1;
-
-        if self.bits_stored == 8 {
-            self.buffer.push(self.bit_buffer);
-            self.bit_buffer = 0;
-            self.bits_stored = 0;
-        }
-    }
-
     pub fn write_bits(&mut self, value: u32, count: u8) {
-        for i in 0..count {
-            self.write_bit((value & (1 << i)) != 0);
+        debug_assert!(count <= 32);
+        let bits = u64::from(value) & ((1_u64 << count) - 1);
+        let mut packed = u64::from(self.bit_buffer) | (bits << self.bits_stored);
+        self.bits_stored += count;
+        while self.bits_stored >= 8 {
+            self.buffer.push(packed as u8);
+            packed >>= 8;
+            self.bits_stored -= 8;
         }
+        self.bit_buffer = packed as u8;
     }
 
     pub fn into_inner(mut self) -> Vec<u8> {

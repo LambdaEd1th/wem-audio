@@ -4,8 +4,18 @@ pub const WAVE_FORMAT_PCM: u16 = 0x0001;
 pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// Audiokinetic Wwise Vorbis format tag.
 pub const WWISE_FORMAT_VORBIS: u16 = 0xFFFF;
-/// Audiokinetic Wwise IMA ADPCM format tag.
-pub const WWISE_FORMAT_IMA_ADPCM: u16 = 0x8311;
+/// Wwise platform ADPCM (normally IMA, also used for some Switch PTADPCM).
+pub const WWISE_FORMAT_IMA_ADPCM: u16 = 0x0002;
+/// Legacy Xbox / Wwise IMA format tag.
+pub const WWISE_FORMAT_IMA_LEGACY: u16 = 0x0069;
+/// Platinum ADPCM, introduced in Wwise 2019.1.
+pub const WWISE_FORMAT_PTADPCM: u16 = 0x8311;
+/// Switch Opus packets with in-band lengths.
+pub const WWISE_FORMAT_OPUS_NX: u16 = 0x3039;
+/// An Ogg Opus stream in the data chunk.
+pub const WWISE_FORMAT_OPUS_OGG: u16 = 0x3040;
+/// Wwise Opus packets with a separate seek table.
+pub const WWISE_FORMAT_OPUS: u16 = 0x3041;
 /// Audiokinetic Wwise AAC format tag.
 pub const WWISE_FORMAT_AAC: u16 = 0xAAC0;
 
@@ -44,6 +54,10 @@ pub enum WemCodec {
     ExtensiblePcm,
     Vorbis,
     ImaAdpcm,
+    PtAdpcm,
+    OpusNx,
+    OpusOgg,
+    Opus,
     Aac,
     Unknown(u16),
 }
@@ -54,18 +68,31 @@ impl WemCodec {
             WAVE_FORMAT_PCM => Self::Pcm,
             WAVE_FORMAT_EXTENSIBLE => Self::ExtensiblePcm,
             WWISE_FORMAT_VORBIS => Self::Vorbis,
-            WWISE_FORMAT_IMA_ADPCM => Self::ImaAdpcm,
+            WWISE_FORMAT_IMA_ADPCM | WWISE_FORMAT_IMA_LEGACY => Self::ImaAdpcm,
+            WWISE_FORMAT_PTADPCM => Self::PtAdpcm,
+            WWISE_FORMAT_OPUS_NX => Self::OpusNx,
+            WWISE_FORMAT_OPUS_OGG => Self::OpusOgg,
+            WWISE_FORMAT_OPUS => Self::Opus,
             WWISE_FORMAT_AAC => Self::Aac,
             value => Self::Unknown(value),
         }
     }
 
+    pub const fn is_opus(self) -> bool {
+        matches!(self, Self::Opus | Self::OpusOgg | Self::OpusNx)
+    }
+
+    /// Canonical tag for writing. See [`WemMetadata::format_tag`] for the source tag.
     pub const fn format_tag(self) -> u16 {
         match self {
             Self::Pcm => WAVE_FORMAT_PCM,
             Self::ExtensiblePcm => WAVE_FORMAT_EXTENSIBLE,
             Self::Vorbis => WWISE_FORMAT_VORBIS,
             Self::ImaAdpcm => WWISE_FORMAT_IMA_ADPCM,
+            Self::PtAdpcm => WWISE_FORMAT_PTADPCM,
+            Self::OpusNx => WWISE_FORMAT_OPUS_NX,
+            Self::OpusOgg => WWISE_FORMAT_OPUS_OGG,
+            Self::Opus => WWISE_FORMAT_OPUS,
             Self::Aac => WWISE_FORMAT_AAC,
             Self::Unknown(value) => value,
         }
@@ -123,12 +150,16 @@ pub struct WemChunks {
     pub cue: Option<WemChunk>,
     pub list: Option<WemChunk>,
     pub smpl: Option<WemChunk>,
+    pub seek: Option<WemChunk>,
+    pub meta: Option<WemChunk>,
 }
 
 /// Common, validated WEM metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WemMetadata {
     pub endian: RiffEndian,
+    /// Original tag, before applying Wwise platform and legacy aliases.
+    pub format_tag: u16,
     pub codec: WemCodec,
     pub channels: u16,
     pub sample_rate: u32,

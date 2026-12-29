@@ -1,7 +1,6 @@
 use super::codebook::CodebookLibrary;
 use super::options::{PacketFormat, SetupFormat, VorbisOptions};
-use crate::bit_stream::BitReader;
-use crate::bit_stream::BitWriter;
+use crate::bit_stream::{BitRead, BitReader, BitSliceReader, BitWriter};
 use crate::container::{
     RiffEndian, WemChunk, WemChunks, WemCodec, WemMetadata, WemReader, read_chunk_exact_from,
 };
@@ -62,8 +61,15 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
     pub fn from_reader(reader: WemReader<R>, options: VorbisOptions) -> WemResult<Self> {
         if reader.metadata().codec != WemCodec::Vorbis {
             return Err(WemError::UnsupportedCodec {
-                format_tag: reader.metadata().codec.format_tag(),
+                format_tag: reader.metadata().format_tag,
             });
+        }
+        if reader.metadata().channels > 255 {
+            return Err(WemError::invalid_field(
+                "Vorbis channels",
+                u64::from(reader.metadata().channels),
+                "maximum 255",
+            ));
         }
         let (input, metadata, chunks) = reader.into_parts();
         let mut converter = Self {
@@ -471,7 +477,7 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
                 .ok_or_else(|| WemError::size_overflow("header triad offset"))?;
             for (index, expected_type) in expected_types.into_iter().enumerate() {
                 let packet = Packet8::read(&mut self.input, offset, self.little_endian)?;
-                if packet.next_offset > data_end {
+                if packet.next_offset > data_offset + u64::from(self.first_audio_packet_offset) {
                     return Err(WemError::invalid_chunk(
                         "data",
                         "Vorbis header triad packet is truncated",
@@ -495,6 +501,9 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
                         "data",
                         format!("invalid Vorbis header packet at triad index {index}"),
                     ));
+                }
+                if expected_type == 5 {
+                    super::codebook::validate_full_setup(&payload[7..])?;
                 }
                 packet_writer.write_packet(payload, serial, PacketWriteEndInfo::EndPage, 0)?;
                 offset = packet.next_offset;
@@ -556,6 +565,7 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
 
         // Audio pages
         let mut offset = data_offset + self.first_audio_packet_offset as u64;
+        let mut pending = None;
 
         while offset < data_end {
             let (packet_header_size, size, packet_payload_offset, granule, next_offset) =
@@ -580,9 +590,10 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
                     )
                 };
 
-            if offset
-                .checked_add(packet_header_size)
-                .is_none_or(|packet_header_end| packet_header_end > data_end)
+            if size == 0
+                || offset
+                    .checked_add(packet_header_size)
+                    .is_none_or(|packet_header_end| packet_header_end > data_end)
                 || next_offset > data_end
             {
                 return Err(WemError::parse("page header truncated"));
@@ -645,11 +656,8 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
                 };
             }
 
-            // Packet Data Rebuilding
-            let mut packet_data = BitWriter::new();
-
-            // First byte handling
-            if self.mod_packets {
+            let payload = if self.mod_packets {
+                let mut packet_data = BitWriter::new();
                 let mbf = mode_blockflag
                     .as_ref()
                     .ok_or_else(|| WemError::parse("didn't load mode_blockflag"))?;
@@ -680,7 +688,7 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
                             self.little_endian,
                             self.no_granule,
                         )?;
-                        if next_packet.size > 0 {
+                        if next_packet.size > 0 && next_packet.next_offset <= data_end {
                             self.input.seek(SeekFrom::Start(next_packet.offset))?;
                             let mut next_bit_reader = BitReader::new(&mut self.input);
                             let next_mode_number = next_bit_reader.read_bits(mode_bits as u8)?;
@@ -703,31 +711,32 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
 
                 prev_blockflag = current_blockflag;
                 packet_data.write_bits(remainder, (8 - mode_bits) as u8);
+                for _ in 1..size {
+                    packet_data.write_bits(self.read_byte()? as u32, 8);
+                }
+                packet_data.into_inner()
             } else {
-                let v = self.read_byte()?;
-                packet_data.write_bits(v as u32, 8);
-            }
-
-            // Remainder of packet
-            for _ in 1..size {
-                let v = self.read_byte()?;
-                packet_data.write_bits(v as u32, 8);
-            }
+                let mut payload = vec![0; size as usize];
+                self.input.read_exact(&mut payload)?;
+                payload
+            };
 
             offset = next_offset;
 
-            let end_info = if offset == data_end {
-                PacketWriteEndInfo::EndStream
-            } else {
-                PacketWriteEndInfo::EndPage
-            };
+            // Imported Ogg packets share their page's final granule. Writing
+            // each as a separate page repeats timestamps and trims the tail.
+            if let Some((packet, previous)) = pending.replace((payload, current_granule)) {
+                let boundary = if !self.no_granule && previous == current_granule {
+                    PacketWriteEndInfo::NormalPacket
+                } else {
+                    PacketWriteEndInfo::EndPage
+                };
+                packet_writer.write_packet(packet, serial, boundary, previous)?;
+            }
+        }
 
-            packet_writer.write_packet(
-                packet_data.into_inner(),
-                serial,
-                end_info,
-                current_granule,
-            )?;
+        if let Some((packet, granule)) = pending {
+            packet_writer.write_packet(packet, serial, PacketWriteEndInfo::EndStream, granule)?;
         }
 
         if offset > data_end {
@@ -811,9 +820,6 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             .data
             .ok_or_else(|| WemError::parse("missing data chunk"))?;
 
-        // Save current position
-        let _current_pos = self.input.stream_position()?;
-
         let setup_packet = Packet::read(
             &mut self.input,
             data.offset + self.setup_packet_offset as u64,
@@ -821,39 +827,38 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             self.no_granule,
         )?;
 
-        self.input.seek(SeekFrom::Start(setup_packet.offset))?;
-
-        if setup_packet.granule != 0 {
-            return Err(WemError::parse("setup packet granule != 0"));
+        if setup_packet.granule != 0
+            || setup_packet.size == 0
+            || setup_packet.next_offset > data.offset + u64::from(self.first_audio_packet_offset)
+        {
+            return Err(WemError::invalid_chunk(
+                "data",
+                "invalid Vorbis setup packet extent or granule",
+            ));
         }
 
-        let setup_is_full = match self.setup_format {
+        // The setup bitstream ends before the first audio packet, even if
+        // the last codebook claims more entries. Never borrow audio bits.
+        let mut payload = vec![0; setup_packet.size as usize];
+        read_chunk_exact_from(
+            &mut self.input,
+            data,
+            setup_packet.offset - data.offset,
+            &mut payload,
+        )?;
+        let full = match self.setup_format {
             SetupFormat::Full => true,
             SetupFormat::Stripped => false,
-            SetupFormat::Auto => {
-                if setup_packet.size < 4 {
-                    false
-                } else {
-                    let mut probe = [0_u8; 4];
-                    self.input.read_exact(&mut probe)?;
-                    self.input.seek(SeekFrom::Start(setup_packet.offset))?;
-                    probe[1] == b'B' && probe[2] == b'C' && probe[3] == b'V'
-                }
-            }
+            SetupFormat::Auto => payload.get(1..4) == Some(b"BCV"),
         };
-
-        if setup_is_full {
-            let setup_size = usize::try_from(setup_packet.size)
-                .map_err(|_| WemError::size_overflow("Vorbis setup packet"))?;
-            let mut setup_payload = vec![0_u8; setup_size];
-            self.input.read_exact(&mut setup_payload)?;
+        if full {
+            super::codebook::validate_full_setup(&payload)?;
             let mut packet = writer.into_inner();
-            packet.extend_from_slice(&setup_payload);
+            packet.extend_from_slice(&payload);
             return Ok((packet, Vec::new()));
         }
 
-        let mut reader = BitReader::new(&mut self.input);
-
+        let mut reader = BitSliceReader::new(&payload);
         let codebook_count_less1 = reader.read_bits(8)?;
         let codebook_count = codebook_count_less1 + 1;
         writer.write_bits(codebook_count_less1, 8);
@@ -906,11 +911,12 @@ mod tests {
     use ogg::PacketReader;
     use std::io::Cursor;
 
-    fn header_triad_wem() -> Vec<u8> {
+    fn header_triad_wem(audio_granules: &[u32]) -> Vec<u8> {
         let headers: [&[u8]; 3] = [
             b"\x01vorbis-identification",
             b"\x03vorbis-comment",
-            b"\x05vorbis-setup",
+            // One non-sparse codebook, one dimension and one entry.
+            b"\x05vorbis\x00BCV\x01\x00\x01\x00\x00\x00\x00",
         ];
         let mut data = Vec::new();
         for header in headers {
@@ -919,6 +925,11 @@ mod tests {
             data.extend_from_slice(header);
         }
         let first_audio_offset = data.len() as u32;
+        for &granule in audio_granules {
+            data.extend_from_slice(&1_u32.to_le_bytes());
+            data.extend_from_slice(&granule.to_le_bytes());
+            data.push(0);
+        }
 
         let mut fmt = Vec::new();
         fmt.extend_from_slice(&crate::WWISE_FORMAT_VORBIS.to_le_bytes());
@@ -954,9 +965,11 @@ mod tests {
 
     #[test]
     fn copies_legacy_header_triad() {
-        let mut decoder =
-            VorbisWemDecoder::with_options(Cursor::new(header_triad_wem()), VorbisOptions::new())
-                .unwrap();
+        let mut decoder = VorbisWemDecoder::with_options(
+            Cursor::new(header_triad_wem(&[])),
+            VorbisOptions::new(),
+        )
+        .unwrap();
         let mut ogg = Vec::new();
         decoder.decode_to_ogg(&mut ogg).unwrap();
 
@@ -966,5 +979,34 @@ mod tests {
             assert_eq!(packet.data[0], packet_type);
             assert_eq!(&packet.data[1..7], b"vorbis");
         }
+    }
+
+    #[test]
+    fn rejects_invalid_codebooks_in_legacy_header_triad() {
+        let mut wem = header_triad_wem(&[]);
+        let sig = wem.windows(3).position(|w| w == b"BCV").unwrap();
+        wem[sig + 3] = 0;
+        let mut decoder =
+            VorbisWemDecoder::with_options(Cursor::new(wem), VorbisOptions::new()).unwrap();
+        assert!(decoder.decode_to_ogg(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn preserves_ogg_pages_when_several_audio_packets_share_a_granule() {
+        let wem = header_triad_wem(&[1024, 1024, 2491, 2491, 2491]);
+        let mut decoder = VorbisWemDecoder::new(Cursor::new(wem)).unwrap();
+        let mut ogg = Vec::new();
+        decoder.decode_to_ogg(&mut ogg).unwrap();
+        let mut packets = PacketReader::new(Cursor::new(ogg));
+        for _ in 0..3 {
+            packets.read_packet_expected().unwrap();
+        }
+        let mut boundaries = Vec::new();
+        while let Some(packet) = packets.read_packet().unwrap() {
+            if packet.last_in_page() {
+                boundaries.push((packet.absgp_page(), packet.last_in_stream()));
+            }
+        }
+        assert_eq!(boundaries, [(1024, false), (2491, true)]);
     }
 }

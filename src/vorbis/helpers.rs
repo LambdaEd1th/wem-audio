@@ -18,32 +18,25 @@ pub fn ilog(v: u32) -> u8 {
 /// This is used in codebook decoding to determine how many values
 /// to read for a multiplicative lookup table.
 pub fn book_map_type1_quantvals(entries: u32, dimensions: u32) -> u32 {
-    if dimensions == 0 {
+    if entries == 0 || dimensions == 0 {
         return 0;
     }
-
-    let bits = ilog(entries);
-    let mut vals = entries >> ((bits as u32 - 1) * (dimensions - 1) / dimensions);
-
-    loop {
-        let mut acc: u64 = 1;
-        let mut acc1: u64 = 1;
-
-        for _ in 0..dimensions {
-            acc = acc.saturating_mul(vals as u64);
-            acc1 = acc1.saturating_mul((vals + 1) as u64);
-        }
-
-        if acc <= entries as u64 && acc1 > entries as u64 {
-            return vals;
-        }
-
-        if acc > entries as u64 {
-            vals -= 1;
+    // Integer root, including the one-dimensional case, without rounding or
+    // multiplying a large codebook length by itself more than necessary.
+    if dimensions == 1 {
+        return entries;
+    }
+    let mut low = 1;
+    let mut high = 1_u32 << u32::from(ilog(entries)).div_ceil(dimensions);
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        if mid.checked_pow(dimensions).is_some_and(|n| n <= entries) {
+            low = mid;
         } else {
-            vals += 1;
+            high = mid;
         }
     }
+    low
 }
 
 #[cfg(test)]
@@ -65,6 +58,10 @@ mod tests {
 
     #[test]
     fn test_book_map_type1_quantvals() {
+        assert_eq!(book_map_type1_quantvals(0, 1), 0);
+        assert_eq!(book_map_type1_quantvals(3, 0), 0);
+        assert_eq!(book_map_type1_quantvals(u32::MAX, 2), 65535);
+        assert_eq!(book_map_type1_quantvals(1, u16::MAX as u32), 1);
         // Common cases from Vorbis codebooks
         // We want the largest vals such that vals^dimensions <= entries and (vals+1)^dimensions > entries
         assert_eq!(book_map_type1_quantvals(8, 2), 2); // 2^2 = 4 <= 8, 3^2 = 9 > 8
