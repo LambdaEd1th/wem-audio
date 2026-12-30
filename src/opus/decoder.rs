@@ -133,7 +133,9 @@ impl<R: Read + Seek> OpusWemDecoder<R> {
             Ok(())
         };
         match self.source {
-            Source::Raw(raw) => raw.walk(&mut self.input, self.end, write),
+            Source::Raw(raw) => raw.walk(&mut self.input, self.end, |packet, pos, last| {
+                write(std::mem::take(packet), pos, last)
+            }),
             Source::Embedded(ogg) => {
                 let end = self.end.unwrap_or(0);
                 let mut finished = false;
@@ -166,12 +168,12 @@ impl<R: Read + Seek> OpusWemDecoder<R> {
         let mut pcm = vec![0.; channels * MAX_SAMPLES];
         let mut position = 0_u64;
         let end = self.end.unwrap_or(u64::MAX);
-        let mut decode = |packet: Vec<u8>, _: u64| -> WemResult<()> {
+        let mut decode = |packet: &[u8]| -> WemResult<()> {
             if position >= end {
                 return Ok(());
             }
             let n = decoder
-                .decode(&packet, MAX_SAMPLES, &mut pcm)
+                .decode(packet, MAX_SAMPLES, &mut pcm)
                 .map_err(error)?;
             let start = skip.saturating_sub(position).min(n as u64) as usize;
             let stop = (end - position).min(n as u64) as usize;
@@ -186,11 +188,11 @@ impl<R: Read + Seek> OpusWemDecoder<R> {
         };
         match self.source {
             Source::Embedded(ogg) => {
-                ogg.walk(&mut self.input, decode)?;
+                ogg.walk(&mut self.input, |packet, _| decode(&packet))?;
             }
-            Source::Raw(raw) => raw.walk(&mut self.input, self.end, |packet, pos, _| {
-                decode(packet, pos)
-            })?,
+            Source::Raw(raw) => {
+                raw.walk(&mut self.input, self.end, |packet, _, _| decode(packet))?
+            }
         }
         if position <= skip {
             return Err(WemError::parse("Opus pre-skip exceeds stream"));

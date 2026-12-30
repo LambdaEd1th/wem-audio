@@ -1,9 +1,9 @@
-#[cfg_attr(not(feature = "transcode"), allow(dead_code))]
+#[cfg(feature = "transcode")]
 mod decoder;
 mod encoder;
 
 #[cfg(feature = "transcode")]
-pub(crate) use decoder::{PcmParams, process_pcm};
+pub(crate) use decoder::process_pcm;
 pub use encoder::PcmWemEncoder;
 
 #[cfg(any(feature = "transcode", feature = "opus"))]

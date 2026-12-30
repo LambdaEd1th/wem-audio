@@ -1,156 +1,68 @@
-//! Wwise audio packet header structures.
-//!
-//! Wwise audio files use different packet header formats depending on the version.
-//! This module provides readers for both the modern 2/6 byte format and the old 8 byte format.
-
-use crate::error::{WemError, WemResult};
+//! Packet framing for Wwise Vorbis headers and audio.
+use crate::{RiffEndian, WemError, WemResult};
 use std::io::{Read, Seek, SeekFrom};
 
-/// Modern packet header (2 or 6 bytes).
-///
-/// Used in newer Wwise audio files.
-/// - 2 bytes when `no_granule` is true: just the packet size
-/// - 6 bytes otherwise: 2 byte size + 4 byte granule position
-pub struct Packet {
-    /// Size of the header in bytes (2 or 6).
-    pub header_size: u64,
-    /// Offset to the packet payload data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Header {
+    /// u16 size, inferred granule
+    Compact,
+    /// u16 size, u32 granule
+    Standard,
+    /// u32 size, u32 granule
+    Legacy,
+}
+
+pub(super) struct Packet {
     pub offset: u64,
-    /// Size of the packet payload in bytes.
     pub size: u32,
-    /// Granule position (sample position) for this packet.
     pub granule: u32,
-    /// Offset to the next packet.
     pub next_offset: u64,
 }
 
-impl Packet {
-    /// Read a packet header from the stream at the given offset.
-    ///
-    /// # Arguments
-    /// * `stream` - Seekable stream to read from
-    /// * `offset` - Position in the stream where the packet header starts
-    /// * `little_endian` - Whether to interpret bytes as little-endian
-    /// * `no_granule` - If true, only read 2-byte header (size only)
-    pub fn read<R: Read + Seek>(
-        stream: &mut R,
-        offset: u64,
-        little_endian: bool,
-        no_granule: bool,
-    ) -> WemResult<Self> {
-        stream.seek(SeekFrom::Start(offset))?;
-
-        let mut buffer = [0u8; 6];
-
-        if no_granule {
-            stream.read_exact(&mut buffer[..2])?;
-
-            let size = if little_endian {
-                u16::from_le_bytes([buffer[0], buffer[1]]) as u32
-            } else {
-                u16::from_be_bytes([buffer[0], buffer[1]]) as u32
-            };
-
-            let payload_offset = offset
-                .checked_add(2)
-                .ok_or_else(|| WemError::parse("Vorbis packet offset overflows u64"))?;
-            let next_offset = payload_offset
-                .checked_add(u64::from(size))
-                .ok_or_else(|| WemError::parse("Vorbis packet end overflows u64"))?;
-            Ok(Self {
-                header_size: 2,
-                offset: payload_offset,
-                size,
-                granule: 0,
-                next_offset,
-            })
-        } else {
-            stream.read_exact(&mut buffer)?;
-
-            let size = if little_endian {
-                u16::from_le_bytes([buffer[0], buffer[1]]) as u32
-            } else {
-                u16::from_be_bytes([buffer[0], buffer[1]]) as u32
-            };
-
-            let granule = if little_endian {
-                u32::from_le_bytes([buffer[2], buffer[3], buffer[4], buffer[5]])
-            } else {
-                u32::from_be_bytes([buffer[2], buffer[3], buffer[4], buffer[5]])
-            };
-
-            let payload_offset = offset
-                .checked_add(6)
-                .ok_or_else(|| WemError::parse("Vorbis packet offset overflows u64"))?;
-            let next_offset = payload_offset
-                .checked_add(u64::from(size))
-                .ok_or_else(|| WemError::parse("Vorbis packet end overflows u64"))?;
-            Ok(Self {
-                header_size: 6,
-                offset: payload_offset,
-                size,
-                granule,
-                next_offset,
-            })
+impl Header {
+    pub fn len(self) -> usize {
+        match self {
+            Self::Compact => 2,
+            Self::Standard => 6,
+            Self::Legacy => 8,
         }
     }
-}
-
-/// Old 8-byte packet header.
-///
-/// Used in older Wwise audio files with header triad present.
-/// Contains 4-byte size and 4-byte granule position.
-pub struct Packet8 {
-    /// Size of the header in bytes (always 8).
-    pub header_size: u64,
-    /// Offset to the packet payload data.
-    pub offset: u64,
-    /// Size of the packet payload in bytes.
-    pub size: u32,
-    /// Granule position (sample position) for this packet.
-    pub granule: u32,
-    /// Offset to the next packet.
-    pub next_offset: u64,
-}
-
-impl Packet8 {
-    /// Read an 8-byte packet header from the stream at the given offset.
-    ///
-    /// # Arguments
-    /// * `stream` - Seekable stream to read from
-    /// * `offset` - Position in the stream where the packet header starts
-    /// * `little_endian` - Whether to interpret bytes as little-endian
-    pub fn read<R: Read + Seek>(
-        stream: &mut R,
+    pub fn at(
+        self,
+        stream: &mut (impl Read + Seek),
         offset: u64,
-        little_endian: bool,
-    ) -> WemResult<Self> {
+        endian: RiffEndian,
+    ) -> WemResult<Packet> {
         stream.seek(SeekFrom::Start(offset))?;
+        self.read(stream, offset, endian)
+    }
 
-        let mut buffer = [0u8; 8];
-        stream.read_exact(&mut buffer)?;
-
-        let (size, granule) = if little_endian {
-            (
-                u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]),
-                u32::from_le_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]),
-            )
-        } else {
-            (
-                u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]),
-                u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]),
-            )
+    /// Read at the current position, leaving the cursor on the payload.
+    pub fn read(
+        self,
+        stream: &mut impl Read,
+        offset: u64,
+        endian: RiffEndian,
+    ) -> WemResult<Packet> {
+        let mut buf = [0; 8];
+        stream.read_exact(&mut buf[..self.len()])?;
+        let size = match self {
+            Self::Legacy => endian.read_u32(buf[..4].try_into().unwrap()),
+            _ => u32::from(endian.read_u16([buf[0], buf[1]])),
         };
-
-        let payload_offset = offset
-            .checked_add(8)
-            .ok_or_else(|| WemError::parse("Vorbis packet offset overflows u64"))?;
-        let next_offset = payload_offset
+        let granule = match self {
+            Self::Legacy => endian.read_u32(buf[4..8].try_into().unwrap()),
+            Self::Standard => endian.read_u32(buf[2..6].try_into().unwrap()),
+            Self::Compact => 0,
+        };
+        let offset = offset
+            .checked_add(self.len() as u64)
+            .ok_or_else(|| WemError::size_overflow("Vorbis packet header"))?;
+        let next_offset = offset
             .checked_add(u64::from(size))
-            .ok_or_else(|| WemError::parse("Vorbis packet end overflows u64"))?;
-        Ok(Self {
-            header_size: 8,
-            offset: payload_offset,
+            .ok_or_else(|| WemError::size_overflow("Vorbis packet end"))?;
+        Ok(Packet {
+            offset,
             size,
             granule,
             next_offset,
@@ -169,9 +81,11 @@ mod tests {
         let data = vec![0x02, 0x01];
         let mut cursor = Cursor::new(data);
 
-        let packet = Packet::read(&mut cursor, 0, true, true).unwrap();
+        let packet = Header::Compact
+            .at(&mut cursor, 0, RiffEndian::Little)
+            .unwrap();
 
-        assert_eq!(packet.header_size, 2);
+        assert_eq!(Header::Compact.len(), 2);
         assert_eq!(packet.offset, 2);
         assert_eq!(packet.size, 258);
         assert_eq!(packet.granule, 0);
@@ -184,9 +98,9 @@ mod tests {
         let data = vec![0x01, 0x02];
         let mut cursor = Cursor::new(data);
 
-        let packet = Packet::read(&mut cursor, 0, false, true).unwrap();
+        let packet = Header::Compact.at(&mut cursor, 0, RiffEndian::Big).unwrap();
 
-        assert_eq!(packet.header_size, 2);
+        assert_eq!(Header::Compact.len(), 2);
         assert_eq!(packet.size, 258);
         assert_eq!(packet.granule, 0);
     }
@@ -197,9 +111,11 @@ mod tests {
         let data = vec![0x00, 0x01, 0x01, 0x02, 0x03, 0x04];
         let mut cursor = Cursor::new(data);
 
-        let packet = Packet::read(&mut cursor, 0, true, false).unwrap();
+        let packet = Header::Standard
+            .at(&mut cursor, 0, RiffEndian::Little)
+            .unwrap();
 
-        assert_eq!(packet.header_size, 6);
+        assert_eq!(Header::Standard.len(), 6);
         assert_eq!(packet.offset, 6);
         assert_eq!(packet.size, 256);
         assert_eq!(packet.granule, 0x04030201);
@@ -212,9 +128,11 @@ mod tests {
         let data = vec![0x01, 0x00, 0x01, 0x02, 0x03, 0x04];
         let mut cursor = Cursor::new(data);
 
-        let packet = Packet::read(&mut cursor, 0, false, false).unwrap();
+        let packet = Header::Standard
+            .at(&mut cursor, 0, RiffEndian::Big)
+            .unwrap();
 
-        assert_eq!(packet.header_size, 6);
+        assert_eq!(Header::Standard.len(), 6);
         assert_eq!(packet.size, 256);
         assert_eq!(packet.granule, 0x01020304);
     }
@@ -227,7 +145,9 @@ mod tests {
         data[11] = 0x00; // size high byte = 128
 
         let mut cursor = Cursor::new(data);
-        let packet = Packet::read(&mut cursor, 10, true, true).unwrap();
+        let packet = Header::Compact
+            .at(&mut cursor, 10, RiffEndian::Little)
+            .unwrap();
 
         assert_eq!(packet.offset, 12); // 10 + 2
         assert_eq!(packet.size, 128);
@@ -240,9 +160,11 @@ mod tests {
         let data = vec![0x00, 0x01, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12];
         let mut cursor = Cursor::new(data);
 
-        let packet = Packet8::read(&mut cursor, 0, true).unwrap();
+        let packet = Header::Legacy
+            .at(&mut cursor, 0, RiffEndian::Little)
+            .unwrap();
 
-        assert_eq!(packet.header_size, 8);
+        assert_eq!(Header::Legacy.len(), 8);
         assert_eq!(packet.offset, 8);
         assert_eq!(packet.size, 256);
         assert_eq!(packet.granule, 0x12345678);
@@ -255,9 +177,9 @@ mod tests {
         let data = vec![0x00, 0x00, 0x01, 0x00, 0x12, 0x34, 0x56, 0x78];
         let mut cursor = Cursor::new(data);
 
-        let packet = Packet8::read(&mut cursor, 0, false).unwrap();
+        let packet = Header::Legacy.at(&mut cursor, 0, RiffEndian::Big).unwrap();
 
-        assert_eq!(packet.header_size, 8);
+        assert_eq!(Header::Legacy.len(), 8);
         assert_eq!(packet.size, 256);
         assert_eq!(packet.granule, 0x12345678);
     }
@@ -276,7 +198,9 @@ mod tests {
         data[27] = 0x00; // granule = 4096
 
         let mut cursor = Cursor::new(data);
-        let packet = Packet8::read(&mut cursor, 20, true).unwrap();
+        let packet = Header::Legacy
+            .at(&mut cursor, 20, RiffEndian::Little)
+            .unwrap();
 
         assert_eq!(packet.offset, 28); // 20 + 8
         assert_eq!(packet.size, 64);
@@ -289,7 +213,7 @@ mod tests {
         let data = vec![0x00]; // Only 1 byte, need at least 2
         let mut cursor = Cursor::new(data);
 
-        let result = Packet::read(&mut cursor, 0, true, true);
+        let result = Header::Compact.at(&mut cursor, 0, RiffEndian::Little);
         assert!(result.is_err());
     }
 
@@ -298,7 +222,7 @@ mod tests {
         let data = vec![0x00; 4]; // Only 4 bytes, need 8
         let mut cursor = Cursor::new(data);
 
-        let result = Packet8::read(&mut cursor, 0, true);
+        let result = Header::Legacy.at(&mut cursor, 0, RiffEndian::Little);
         assert!(result.is_err());
     }
 }

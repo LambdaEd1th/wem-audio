@@ -31,7 +31,9 @@ pub use vorbis::{
 #[cfg(all(feature = "aac", not(target_arch = "wasm32")))]
 pub use aac::probe_aac_file;
 #[cfg(feature = "aac")]
-pub use aac::{AacMetadata, AacWemEncoder, extract_wem_aac, probe_aac_bytes, probe_aac_metadata};
+pub use aac::{
+    AacContainer, AacMetadata, AacWemEncoder, extract_wem_aac, probe_aac_bytes, probe_aac_metadata,
+};
 #[cfg(feature = "wav")]
 pub use adpcm::{AdpcmFormat, AdpcmWemEncoder};
 #[cfg(feature = "opus")]

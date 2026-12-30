@@ -1,96 +1,92 @@
-use crate::error::{WemError, WemResult};
+use crate::{WemCodec, WemError, WemReader, WemResult};
 use std::io::{Read, Seek, SeekFrom, Write};
 
-pub struct PcmParams {
-    pub channels: u16,
-    pub sample_rate: u32,
-    pub bits_per_sample: u16,
-    pub is_little_endian: bool,
-    pub data_offset: u64,
-    pub data_size: u32,
-}
-
-pub fn process_pcm<R: Read + Seek, W: Write + Seek>(
-    mut input: R,
+pub(crate) fn process_pcm<R: Read + Seek, W: Write + Seek>(
+    reader: WemReader<R>,
     output: W,
-    params: PcmParams,
 ) -> WemResult<()> {
-    if params.channels == 0 {
-        return Err(WemError::parse(
-            "PCM channel count must be greater than zero",
+    let meta = reader.metadata();
+    let bits = meta.bits_per_sample;
+    let float = meta.codec == WemCodec::FloatPcm;
+    if !matches!(bits, 8 | 16 | 24 | 32) || (float && bits != 32) {
+        return Err(WemError::unsupported_variant("PCM bit depth"));
+    }
+    let width = bits / 8;
+    let frame = meta
+        .channels
+        .checked_mul(width)
+        .ok_or_else(|| WemError::size_overflow("PCM block alignment"))?;
+    if frame != meta.block_align {
+        return Err(WemError::invalid_chunk(
+            "fmt ",
+            "inconsistent PCM block alignment",
         ));
     }
-    if params.sample_rate == 0 {
-        return Err(WemError::parse("PCM sample rate must be greater than zero"));
+    let trailing = meta.data_size % u64::from(frame);
+    if trailing != 0 && (!meta.is_prefetch() || meta.data_size < u64::from(frame)) {
+        return Err(WemError::invalid_chunk("data", "incomplete PCM frame"));
     }
-    input.seek(SeekFrom::Start(params.data_offset))?;
-
+    let mut remaining = meta.data_size - trailing;
+    if meta.sample_rate.checked_mul(frame.into()).is_none() || remaining > u64::from(u32::MAX - 68)
+    {
+        return Err(WemError::size_overflow("PCM WAV"));
+    }
     let spec = hound::WavSpec {
-        channels: params.channels,
-        sample_rate: params.sample_rate,
-        bits_per_sample: params.bits_per_sample,
-        sample_format: hound::SampleFormat::Int,
+        channels: meta.channels,
+        sample_rate: meta.sample_rate,
+        bits_per_sample: bits,
+        sample_format: if float {
+            hound::SampleFormat::Float
+        } else {
+            hound::SampleFormat::Int
+        },
     };
-
-    let mut wav_writer = hound::WavWriter::new(output, spec).map_err(WemError::Wav)?;
-    let mut buffer = vec![0u8; params.data_size as usize];
-    input.read_exact(&mut buffer)?;
-
-    match params.bits_per_sample {
-        8 => {
-            for byte in buffer {
-                let sample = (i16::from(byte) - 128) as i8;
-                wav_writer.write_sample(sample).map_err(WemError::Wav)?;
+    let endian = meta.endian;
+    let offset = meta.data_offset;
+    let mut input = reader.into_inner();
+    input.seek(SeekFrom::Start(offset))?;
+    let mut wav = hound::WavWriter::new(output, spec)?;
+    // Keep whole interleaved frames together across reads, including 24-bit samples.
+    let frame = usize::from(frame);
+    let mut buffer = vec![0; (32 * 1024 / frame).max(1) * frame];
+    while remaining > 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..n];
+        input.read_exact(chunk)?;
+        if !endian.is_little() && width > 1 {
+            for bytes in chunk.chunks_exact_mut(width.into()) {
+                bytes.reverse();
             }
         }
-        16 => {
-            if !buffer.len().is_multiple_of(2) {
-                return Err(WemError::parse("16-bit PCM payload has a trailing byte"));
+        match bits {
+            8 => {
+                for &byte in chunk.iter() {
+                    wav.write_sample((byte ^ 128) as i8)?;
+                }
             }
-            for bytes in buffer.as_chunks::<2>().0 {
-                let sample = if params.is_little_endian {
-                    i16::from_le_bytes(*bytes)
-                } else {
-                    i16::from_be_bytes(*bytes)
-                };
-                wav_writer.write_sample(sample).map_err(WemError::Wav)?;
+            16 => {
+                for &bytes in chunk.as_chunks::<2>().0 {
+                    wav.write_sample(i16::from_le_bytes(bytes))?;
+                }
             }
-        }
-        24 => {
-            if !buffer.len().is_multiple_of(3) {
-                return Err(WemError::parse("24-bit PCM payload is not sample-aligned"));
+            24 => {
+                for &[a, b, c] in chunk.as_chunks::<3>().0 {
+                    wav.write_sample(i32::from_le_bytes([0, a, b, c]) >> 8)?;
+                }
             }
-            for bytes in buffer.as_chunks::<3>().0 {
-                let value = if params.is_little_endian {
-                    u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16)
-                } else {
-                    (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2])
-                };
-                let sample = ((value << 8) as i32) >> 8;
-                wav_writer.write_sample(sample).map_err(WemError::Wav)?;
+            _ if float => {
+                for &bytes in chunk.as_chunks::<4>().0 {
+                    wav.write_sample(f32::from_le_bytes(bytes))?;
+                }
             }
-        }
-        32 => {
-            if !buffer.len().is_multiple_of(4) {
-                return Err(WemError::parse("32-bit PCM payload is not sample-aligned"));
-            }
-            for bytes in buffer.as_chunks::<4>().0 {
-                let sample = if params.is_little_endian {
-                    i32::from_le_bytes(*bytes)
-                } else {
-                    i32::from_be_bytes(*bytes)
-                };
-                wav_writer.write_sample(sample).map_err(WemError::Wav)?;
+            _ => {
+                for &bytes in chunk.as_chunks::<4>().0 {
+                    wav.write_sample(i32::from_le_bytes(bytes))?;
+                }
             }
         }
-        _ => {
-            return Err(WemError::parse(format!(
-                "unsupported PCM bit depth: {}",
-                params.bits_per_sample
-            )));
-        }
+        remaining -= n as u64;
     }
-
-    wav_writer.finalize().map_err(WemError::Wav)?;
+    wav.finalize()?;
     Ok(())
 }

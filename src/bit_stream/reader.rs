@@ -3,6 +3,7 @@
 //! Reads individual bits LSB-first from byte slices or streams.
 
 use crate::error::{WemError, WemResult};
+#[cfg(test)]
 use std::io::Read;
 
 /// Trait for reading bits from a source.
@@ -31,6 +32,7 @@ pub trait BitRead {
 }
 
 /// Reads individual bits (LSB first) from memory or a stream.
+#[cfg(test)]
 pub struct BitReader<R: Read> {
     reader: R,
     current_byte: u8,
@@ -38,6 +40,7 @@ pub struct BitReader<R: Read> {
     bytes_read: u64,
 }
 
+#[cfg(test)]
 impl<R: Read> BitReader<R> {
     /// Create a new BitReader from a Read source.
     pub fn new(reader: R) -> Self {
@@ -85,6 +88,7 @@ impl<R: Read> BitReader<R> {
     }
 }
 
+#[cfg(test)]
 impl<R: Read> BitRead for BitReader<R> {
     fn read_bit(&mut self) -> WemResult<bool> {
         BitReader::read_bit(self)

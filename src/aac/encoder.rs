@@ -2,11 +2,7 @@ use crate::container::WWISE_FORMAT_AAC;
 use crate::error::{WemError, WemResult};
 use byteorder::{LittleEndian, WriteBytesExt};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use symphonia::core::codecs::audio::CODEC_ID_NULL_AUDIO;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::io::MediaSource;
 
 /// Metadata required by Wwise's AAC WEM header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,43 +32,16 @@ impl AacMetadata {
     }
 }
 
-/// Probes AAC-in-MP4/M4A metadata from any Symphonia media source.
+/// Probes ADTS or AAC-in-MP4/M4A metadata from any Symphonia media source.
 ///
-/// A `Cursor<Vec<u8>>` can be used by browser and WASM callers.
-pub fn probe_aac_metadata<R: MediaSource + 'static>(
+/// A `Cursor<&[u8]>` can be used by browser and WASM callers.
+pub fn probe_aac_metadata<R: MediaSource>(
     input: R,
     extension: Option<&str>,
 ) -> WemResult<AacMetadata> {
     let byte_len = input.byte_len();
-    let media = MediaSourceStream::new(Box::new(input), Default::default());
-    let mut hint = Hint::new();
-    if let Some(extension) = extension {
-        hint.with_extension(extension);
-    }
-    let format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            media,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|error| WemError::audio(format!("failed to probe AAC stream: {error}")))?;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|track| {
-            track
-                .codec_params
-                .as_ref()
-                .and_then(|params| params.audio())
-                .is_some_and(|audio| audio.codec != CODEC_ID_NULL_AUDIO)
-        })
-        .ok_or_else(|| WemError::audio("AAC stream has no supported audio track"))?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|params| params.audio())
-        .ok_or_else(|| WemError::audio("AAC audio parameters are unavailable"))?;
+    let format = super::open(input, extension)?;
+    let (track, params) = super::aac_track(&*format)?;
     let channels = params
         .channels
         .as_ref()
@@ -122,7 +91,7 @@ pub fn probe_aac_file(path: &std::path::Path) -> WemResult<AacMetadata> {
     probe_aac_metadata(input, path.extension().and_then(std::ffi::OsStr::to_str))
 }
 
-/// Wraps an existing AAC-in-MP4/M4A stream in a Wwise AAC WEM container.
+/// Wraps an existing ADTS or AAC-in-MP4/M4A stream in a Wwise AAC WEM container.
 pub struct AacWemEncoder<R: Read + Seek> {
     input: R,
     metadata: AacMetadata,
@@ -146,7 +115,8 @@ impl<R: Read + Seek> AacWemEncoder<R> {
         const FMT_CHUNK_SIZE: u32 = 0x20;
         let riff_payload_size = 4_u32
             .checked_add(8 + FMT_CHUNK_SIZE)
-            .and_then(|size| size.checked_add(8 + self.data_size))
+            .and_then(|size| size.checked_add(8))
+            .and_then(|size| size.checked_add(self.data_size))
             .ok_or_else(|| WemError::size_overflow("AAC WEM RIFF"))?;
 
         output.write_all(b"RIFF")?;

@@ -3,6 +3,7 @@ use crate::error::{WemError, WemResult};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Parsed WEM container backed by a seekable source.
+#[derive(Clone)]
 pub struct WemReader<R> {
     input: R,
     metadata: WemMetadata,
@@ -59,7 +60,14 @@ impl<R: Read + Seek> WemReader<R> {
             let data_offset = offset
                 .checked_add(8)
                 .ok_or_else(|| WemError::size_overflow("RIFF chunk offset"))?;
-            let available = file_size
+            // A prefetched WEM may declare more bytes than are present. Never
+            // satisfy such a declaration with trailing bytes outside the RIFF.
+            if file_size > scan_end && u64::from(declared_size) > scan_end - data_offset {
+                return Err(WemError::invalid_riff(
+                    "chunk extends beyond the RIFF boundary",
+                ));
+            }
+            let available = scan_end
                 .saturating_sub(data_offset)
                 .min(u64::from(declared_size));
             let chunk = WemChunk::new(id, data_offset, available, declared_size);
@@ -115,13 +123,8 @@ impl<R: Read + Seek> WemReader<R> {
         if format_tag == WWISE_FORMAT_IMA_ADPCM && channels.checked_mul(260) == Some(block_align) {
             codec = WemCodec::PtAdpcm;
         }
-        // Some streamed PCMEX headers wrap a standard Ogg Opus payload.
-        if codec == WemCodec::ExtensiblePcm && data.is_truncated() && data.size() >= 36 {
-            let mut prefix = [0; 36];
-            read_chunk_exact_from(&mut input, data, 0, &mut prefix)?;
-            if prefix.starts_with(b"OggS") && &prefix[28..] == b"OpusHead" {
-                codec = WemCodec::OpusOgg;
-            }
+        if codec == WemCodec::ExtensiblePcm {
+            codec = extensible_codec(&mut input, endian, fmt, data)?;
         }
         let metadata = WemMetadata {
             endian,
@@ -188,6 +191,55 @@ impl<R: Read + Seek> WemReader<R> {
         }
         Ok(copied)
     }
+}
+
+/// Check the first Ogg identification packet without opening a decoder.
+/// A page has a 27-byte fixed header and up to 255 lacing values.
+pub fn is_ogg_opus(prefix: &[u8]) -> bool {
+    if !prefix.starts_with(b"OggS") || prefix.len() < 28 || prefix[4] != 0 {
+        return false;
+    }
+    let segments = usize::from(prefix[26]);
+    let start = 27 + segments;
+    segments > 0 && prefix[27] >= 8 && prefix.get(start..start + 8) == Some(b"OpusHead")
+}
+
+fn extensible_codec<R: Read + Seek>(
+    input: &mut R,
+    endian: RiffEndian,
+    fmt: WemChunk,
+    data: WemChunk,
+) -> WemResult<WemCodec> {
+    // A Wwise PCMEX header can wrap Ogg Opus. Apply the same check to
+    // complete files and prefetched banks, regardless of the declared length.
+    if data.size() >= 36 {
+        let mut prefix = [0; 27 + 255 + 8];
+        let n = data.size().min(prefix.len() as u64) as usize;
+        read_chunk_exact_from(input, data, 0, &mut prefix[..n])?;
+        if is_ogg_opus(&prefix[..n]) {
+            return Ok(WemCodec::OpusOgg);
+        }
+    }
+    // Short Wwise extensions store AkChannelConfig without a SubFormat GUID.
+    if fmt.size() < 18 {
+        return Ok(WemCodec::ExtensiblePcm);
+    }
+    let mut size = [0; 2];
+    read_chunk_exact_from(input, fmt, 16, &mut size)?;
+    if endian.read_u16(size) < 22 {
+        return Ok(WemCodec::ExtensiblePcm);
+    }
+    let mut guid = [0; 16];
+    read_chunk_exact_from(input, fmt, 24, &mut guid)?;
+    // WAVE subformats have the standard KSDATAFORMAT GUID suffix.
+    if guid[4..] != [0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113] {
+        return Ok(WemCodec::Unknown(super::WAVE_FORMAT_EXTENSIBLE));
+    }
+    Ok(match u32::from_le_bytes(guid[..4].try_into().unwrap()) {
+        1 => WemCodec::ExtensiblePcm,
+        3 => WemCodec::FloatPcm,
+        _ => WemCodec::Unknown(super::WAVE_FORMAT_EXTENSIBLE),
+    })
 }
 
 pub fn inspect_wem<R: Read + Seek>(input: &mut R) -> WemResult<WemMetadata> {

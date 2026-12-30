@@ -38,8 +38,7 @@ impl<R: Read> PcmWemEncoder<R> {
         }
         let data_size = input
             .len()
-            .checked_mul(u32::from(spec.bits_per_sample))
-            .and_then(|bits| bits.checked_div(8))
+            .checked_mul(u32::from(spec.bits_per_sample / 8))
             .ok_or_else(|| WemError::size_overflow("PCM payload"))?;
 
         Ok(Self {
@@ -55,12 +54,12 @@ impl<R: Read> PcmWemEncoder<R> {
         const FMT_CHUNK_SIZE: u32 = 16;
         let riff_payload_size = 4_u32
             .checked_add(8 + FMT_CHUNK_SIZE)
-            .and_then(|size| size.checked_add(8 + self.data_size))
+            .and_then(|size| size.checked_add(8))
+            .and_then(|size| size.checked_add(self.data_size))
             .ok_or_else(|| WemError::size_overflow("PCM WEM RIFF"))?;
         let block_align = self
             .channels
-            .checked_mul(self.bits_per_sample)
-            .and_then(|bits| bits.checked_div(8))
+            .checked_mul(self.bits_per_sample / 8)
             .ok_or_else(|| WemError::size_overflow("PCM block alignment"))?;
         let average_bytes_per_second = self
             .sample_rate

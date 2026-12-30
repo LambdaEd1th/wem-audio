@@ -1,12 +1,11 @@
 use super::codebook::CodebookLibrary;
 use super::options::{PacketFormat, SetupFormat, VorbisOptions};
-use crate::bit_stream::{BitRead, BitReader, BitSliceReader, BitWriter};
+use super::{audio::AudioStream, packet::Header};
+use crate::bit_stream::{BitRead, BitSliceReader, BitWriter};
 use crate::container::{
-    RiffEndian, WemChunk, WemChunks, WemCodec, WemMetadata, WemReader, read_chunk_exact_from,
+    WemChunk, WemChunks, WemCodec, WemMetadata, WemReader, read_chunk_exact_from,
 };
 use crate::error::{WemError, WemResult};
-use crate::vorbis::helpers::ilog;
-use crate::vorbis::packet::{Packet, Packet8};
 use ogg::{PacketWriteEndInfo, PacketWriter};
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -17,7 +16,6 @@ pub struct VorbisWemDecoder<R: Read + Seek> {
     codebooks: Option<CodebookLibrary>,
     inline_codebooks: bool,
     setup_format: SetupFormat,
-    little_endian: bool,
     metadata: WemMetadata,
     chunks: WemChunks,
 
@@ -46,7 +44,6 @@ pub struct VorbisWemDecoder<R: Read + Seek> {
     no_granule: bool,
     mod_packets: bool,
     header_triad_present: bool,
-    old_packet_headers: bool,
 }
 
 impl<R: Read + Seek> VorbisWemDecoder<R> {
@@ -77,7 +74,6 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             codebooks: options.codebooks,
             inline_codebooks: options.inline_codebooks,
             setup_format: options.setup_format,
-            little_endian: metadata.endian == RiffEndian::Little,
             channels: metadata.channels,
             sample_rate: metadata.sample_rate,
             avg_bytes_per_second: metadata.average_bytes_per_second,
@@ -97,7 +93,6 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             no_granule: false,
             mod_packets: false,
             header_triad_present: false,
-            old_packet_headers: false,
         };
 
         converter.parse_fmt_chunk()?;
@@ -105,42 +100,21 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
         converter.parse_smpl_chunk()?;
         converter.parse_vorb_chunk(options.packet_format)?;
 
-        if converter.metadata.is_prefetch() && converter.metadata.declared_data_size != 0 {
-            let scaled = u64::from(converter.sample_count)
-                .checked_mul(converter.metadata.data_size)
-                .ok_or_else(|| WemError::size_overflow("prefetch sample count"))?
-                / u64::from(converter.metadata.declared_data_size);
-            converter.sample_count = u32::try_from(scaled)
-                .map_err(|_| WemError::size_overflow("prefetch sample count"))?;
-        }
-
         converter.validate_loops()?;
         Ok(converter)
     }
 
     // Helper methods for reading values
-    fn read_u32_static(input: &mut R, little_endian: bool) -> WemResult<u32> {
-        let mut buf = [0u8; 4];
-        input.read_exact(&mut buf)?;
-        Ok(if little_endian {
-            u32::from_le_bytes(buf)
-        } else {
-            u32::from_be_bytes(buf)
-        })
-    }
-
     fn read_u32(&mut self) -> WemResult<u32> {
-        Self::read_u32_static(&mut self.input, self.little_endian)
+        let mut bytes = [0; 4];
+        self.input.read_exact(&mut bytes)?;
+        Ok(self.metadata.endian.read_u32(bytes))
     }
 
     fn read_u16(&mut self) -> WemResult<u16> {
-        let mut buf = [0u8; 2];
-        self.input.read_exact(&mut buf)?;
-        Ok(if self.little_endian {
-            u16::from_le_bytes(buf)
-        } else {
-            u16::from_be_bytes(buf)
-        })
+        let mut bytes = [0; 2];
+        self.input.read_exact(&mut bytes)?;
+        Ok(self.metadata.endian.read_u16(bytes))
     }
 
     fn read_byte(&mut self) -> WemResult<u8> {
@@ -242,7 +216,7 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
         if let Some(cue) = self.chunks.cue {
             let mut bytes = [0_u8; 4];
             read_chunk_exact_from(&mut self.input, cue, 0, &mut bytes)?;
-            self.cue_count = self.read_endian_u32(bytes);
+            self.cue_count = self.metadata.endian.read_u32(bytes);
         }
         Ok(())
     }
@@ -252,7 +226,9 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             let mut bytes = [0_u8; 0x34];
             read_chunk_exact_from(&mut self.input, smpl, 0, &mut bytes)?;
             self.loop_count =
-                self.read_endian_u32([bytes[0x1C], bytes[0x1D], bytes[0x1E], bytes[0x1F]]);
+                self.metadata
+                    .endian
+                    .read_u32([bytes[0x1C], bytes[0x1D], bytes[0x1E], bytes[0x1F]]);
 
             if self.loop_count != 1 {
                 return Err(WemError::unsupported_variant(
@@ -261,9 +237,13 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             }
 
             self.loop_start =
-                self.read_endian_u32([bytes[0x2C], bytes[0x2D], bytes[0x2E], bytes[0x2F]]);
+                self.metadata
+                    .endian
+                    .read_u32([bytes[0x2C], bytes[0x2D], bytes[0x2E], bytes[0x2F]]);
             self.loop_end =
-                self.read_endian_u32([bytes[0x30], bytes[0x31], bytes[0x32], bytes[0x33]]);
+                self.metadata
+                    .endian
+                    .read_u32([bytes[0x30], bytes[0x31], bytes[0x32], bytes[0x33]]);
         }
         Ok(())
     }
@@ -332,7 +312,6 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
         match vorb_size {
             0x28 | 0x2C => {
                 self.header_triad_present = true;
-                self.old_packet_headers = true;
             }
             0x2A | 0x32 | 0x34 => {
                 self.uid = self.read_u32()?;
@@ -383,7 +362,7 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
 
             if self.loop_start >= self.sample_count
                 || self.loop_end > self.sample_count
-                || self.loop_start > self.loop_end
+                || self.loop_start >= self.loop_end
             {
                 return Err(WemError::parse("loops out of range"));
             }
@@ -391,11 +370,13 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
         Ok(())
     }
 
-    fn read_endian_u32(&self, bytes: [u8; 4]) -> u32 {
-        if self.little_endian {
-            u32::from_le_bytes(bytes)
+    fn packet_header(&self) -> Header {
+        if self.header_triad_present {
+            Header::Legacy
+        } else if self.no_granule {
+            Header::Compact
         } else {
-            u32::from_be_bytes(bytes)
+            Header::Standard
         }
     }
 
@@ -459,24 +440,15 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             .data
             .ok_or_else(|| WemError::missing_chunk("data"))?;
         let data_offset = data.offset;
-        let data_size = data.size;
-        // data.size is already clamped to file_size in read_chunks if prefetch
-        let data_end = data_offset + data_size;
-
         let mut packet_writer = PacketWriter::new(output);
-        let serial = 0x80000001; // Random serial or fixed
-
-        let mut mode_bits = 0i32;
-
-        let mut prev_blockflag = false;
-
+        let serial = 0x80000001;
         let mode_blockflag = if self.header_triad_present {
             let expected_types = [1_u8, 3, 5];
             let mut offset = data_offset
                 .checked_add(u64::from(self.setup_packet_offset))
                 .ok_or_else(|| WemError::size_overflow("header triad offset"))?;
             for (index, expected_type) in expected_types.into_iter().enumerate() {
-                let packet = Packet8::read(&mut self.input, offset, self.little_endian)?;
+                let packet = Header::Legacy.at(&mut self.input, offset, self.metadata.endian)?;
                 if packet.next_offset > data_offset + u64::from(self.first_audio_packet_offset) {
                     return Err(WemError::invalid_chunk(
                         "data",
@@ -492,7 +464,6 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
                 let packet_size = usize::try_from(packet.size)
                     .map_err(|_| WemError::size_overflow("Vorbis header packet"))?;
                 let mut payload = vec![0_u8; packet_size];
-                self.input.seek(SeekFrom::Start(packet.offset))?;
                 self.input.read_exact(&mut payload)?;
                 if payload.first().copied() != Some(expected_type)
                     || payload.get(1..7) != Some(VORBIS_BYTES)
@@ -517,7 +488,7 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
                     "header triad does not end at the first audio packet offset",
                 ));
             }
-            None
+            Vec::new()
         } else {
             let id_data = self.generate_identification_packet()?;
             packet_writer.write_packet(id_data, serial, PacketWriteEndInfo::EndPage, 0)?;
@@ -528,222 +499,24 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             let (setup_data, mb_flag) = self.generate_setup_packet()?;
             packet_writer.write_packet(setup_data, serial, PacketWriteEndInfo::EndPage, 0)?;
 
-            if !mb_flag.is_empty() {
-                mode_bits = ilog(mb_flag.len() as u32 - 1) as i32;
-            }
-            Some(mb_flag)
+            mb_flag
         };
-
-        // For granule calculation
-        let (blocksize_0, blocksize_1) = if self.no_granule {
-            (
-                1_u32
-                    .checked_shl(u32::from(self.blocksize_0_pow))
-                    .ok_or_else(|| {
-                        WemError::invalid_field(
-                            "blocksize_0_pow",
-                            u64::from(self.blocksize_0_pow),
-                            "shift exceeds u32",
-                        )
-                    })?,
-                1_u32
-                    .checked_shl(u32::from(self.blocksize_1_pow))
-                    .ok_or_else(|| {
-                        WemError::invalid_field(
-                            "blocksize_1_pow",
-                            u64::from(self.blocksize_1_pow),
-                            "shift exceeds u32",
-                        )
-                    })?,
-            )
-        } else {
-            (0, 0)
+        let first = u64::from(self.first_audio_packet_offset);
+        let audio = AudioStream {
+            header: self.packet_header(),
+            endian: self.metadata.endian,
+            modified: self.mod_packets,
+            modes: &mode_blockflag,
+            block_sizes: [1 << self.blocksize_0_pow, 1 << self.blocksize_1_pow],
+            samples: self.sample_count,
+            prefetch: data.is_truncated(),
         };
-        let mut granule_pos: i64 = 0;
-        let mut prev_blocksize: u32 = 0;
-        let mut first_packet = true;
-
-        // Audio pages
-        let mut offset = data_offset + self.first_audio_packet_offset as u64;
-        let mut pending = None;
-
-        while offset < data_end {
-            let (packet_header_size, size, packet_payload_offset, granule, next_offset) =
-                if self.old_packet_headers {
-                    let packet = Packet8::read(&mut self.input, offset, self.little_endian)?;
-                    (
-                        packet.header_size,
-                        packet.size,
-                        packet.offset,
-                        packet.granule,
-                        packet.next_offset,
-                    )
-                } else {
-                    let packet =
-                        Packet::read(&mut self.input, offset, self.little_endian, self.no_granule)?;
-                    (
-                        packet.header_size,
-                        packet.size,
-                        packet.offset,
-                        packet.granule,
-                        packet.next_offset,
-                    )
-                };
-
-            if size == 0
-                || offset
-                    .checked_add(packet_header_size)
-                    .is_none_or(|packet_header_end| packet_header_end > data_end)
-                || next_offset > data_end
-            {
-                return Err(WemError::parse("page header truncated"));
-            }
-
-            offset = packet_payload_offset;
-            self.input.seek(SeekFrom::Start(offset))?;
-
-            let current_granule: u64;
-
-            // Determine granule for this page
-            let is_last_packet = next_offset >= data_end;
-
-            if self.no_granule {
-                // Calculate granule from block sizes
-                let curr_blocksize = if let Some(ref mbf) = mode_blockflag {
-                    if mode_bits > 0 && size > 0 {
-                        // Read mode number from first byte
-                        let first_byte = self.read_byte()?;
-                        self.input.seek(SeekFrom::Start(offset))?; // Seek back
-
-                        let mode_number = if self.mod_packets {
-                            (first_byte as u32) & ((1 << mode_bits) - 1)
-                        } else {
-                            ((first_byte as u32) >> 1) & ((1 << mode_bits) - 1)
-                        };
-
-                        let blockflag = mbf
-                            .get(mode_number as usize)
-                            .copied()
-                            .ok_or_else(|| WemError::parse("invalid Vorbis mode number"))?;
-                        if blockflag { blocksize_1 } else { blocksize_0 }
-                    } else {
-                        blocksize_0
-                    }
-                } else {
-                    blocksize_0
-                };
-
-                // Calculate samples for this packet
-                if first_packet {
-                    first_packet = false;
-                } else {
-                    granule_pos += ((prev_blocksize + curr_blocksize) / 4) as i64;
-                }
-
-                prev_blocksize = curr_blocksize;
-
-                if is_last_packet && self.sample_count > 0 {
-                    current_granule = self.sample_count as u64;
-                } else {
-                    current_granule = granule_pos as u64;
-                }
-            } else {
-                // Use granule from packet
-                current_granule = if granule == 0xFFFFFFFF {
-                    1
-                } else {
-                    granule as u64
-                };
-            }
-
-            let payload = if self.mod_packets {
-                let mut packet_data = BitWriter::new();
-                let mbf = mode_blockflag
-                    .as_ref()
-                    .ok_or_else(|| WemError::parse("didn't load mode_blockflag"))?;
-
-                // OUT: 1 bit packet type (0 == audio)
-                packet_data.write_bits(0, 1);
-
-                self.input.seek(SeekFrom::Start(offset))?;
-                let mut bit_reader = BitReader::new(&mut self.input);
-
-                // IN/OUT: N bit mode number
-                let mode_number = bit_reader.read_bits(mode_bits as u8)?;
-                packet_data.write_bits(mode_number, mode_bits as u8);
-                let current_blockflag = mbf
-                    .get(mode_number as usize)
-                    .copied()
-                    .ok_or_else(|| WemError::parse("invalid Vorbis mode number"))?;
-
-                // IN: remaining bits of first byte
-                let remainder = bit_reader.read_bits((8 - mode_bits) as u8)?;
-
-                if current_blockflag {
-                    // Long window, peek at next frame
-                    let next_blockflag = if next_offset + packet_header_size <= data_end {
-                        let next_packet = Packet::read(
-                            &mut self.input,
-                            next_offset,
-                            self.little_endian,
-                            self.no_granule,
-                        )?;
-                        if next_packet.size > 0 && next_packet.next_offset <= data_end {
-                            self.input.seek(SeekFrom::Start(next_packet.offset))?;
-                            let mut next_bit_reader = BitReader::new(&mut self.input);
-                            let next_mode_number = next_bit_reader.read_bits(mode_bits as u8)?;
-                            mbf.get(next_mode_number as usize)
-                                .copied()
-                                .ok_or_else(|| WemError::parse("invalid next Vorbis mode number"))?
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    // OUT: previous/next window type bits
-                    packet_data.write_bits(if prev_blockflag { 1 } else { 0 }, 1);
-                    packet_data.write_bits(if next_blockflag { 1 } else { 0 }, 1);
-
-                    self.input.seek(SeekFrom::Start(offset + 1))?;
-                }
-
-                prev_blockflag = current_blockflag;
-                packet_data.write_bits(remainder, (8 - mode_bits) as u8);
-                for _ in 1..size {
-                    packet_data.write_bits(self.read_byte()? as u32, 8);
-                }
-                packet_data.into_inner()
-            } else {
-                let mut payload = vec![0; size as usize];
-                self.input.read_exact(&mut payload)?;
-                payload
-            };
-
-            offset = next_offset;
-
-            // Imported Ogg packets share their page's final granule. Writing
-            // each as a separate page repeats timestamps and trims the tail.
-            if let Some((packet, previous)) = pending.replace((payload, current_granule)) {
-                let boundary = if !self.no_granule && previous == current_granule {
-                    PacketWriteEndInfo::NormalPacket
-                } else {
-                    PacketWriteEndInfo::EndPage
-                };
-                packet_writer.write_packet(packet, serial, boundary, previous)?;
-            }
-        }
-
-        if let Some((packet, granule)) = pending {
-            packet_writer.write_packet(packet, serial, PacketWriteEndInfo::EndStream, granule)?;
-        }
-
-        if offset > data_end {
-            return Err(WemError::parse("page truncated"));
-        }
-
-        Ok(())
+        self.input.seek(SeekFrom::Start(data_offset + first))?;
+        audio.write(
+            (&mut self.input).take(data.size - first),
+            &mut packet_writer,
+            serial,
+        )
     }
 
     fn write_vorbis_packet_header(&self, writer: &mut BitWriter, packet_type: u8) {
@@ -791,7 +564,10 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             writer.write_bits(c as u32, 8);
         }
 
-        if self.loop_count == 0 {
+        // smpl describes the full file, never advertise an unavailable loop in a prefix.
+        if self.loop_count == 0
+            || self.metadata.data_size < u64::from(self.metadata.declared_data_size)
+        {
             writer.write_bits(0, 32); // no user comments
         } else {
             writer.write_bits(2, 32); // two comments
@@ -822,11 +598,10 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
             .data
             .ok_or_else(|| WemError::parse("missing data chunk"))?;
 
-        let setup_packet = Packet::read(
+        let setup_packet = self.packet_header().at(
             &mut self.input,
             data.offset + self.setup_packet_offset as u64,
-            self.little_endian,
-            self.no_granule,
+            self.metadata.endian,
         )?;
 
         if setup_packet.granule != 0

@@ -1,5 +1,7 @@
 /// Standard integer PCM format tag.
 pub const WAVE_FORMAT_PCM: u16 = 0x0001;
+/// IEEE floating-point PCM.
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 /// WAVEFORMATEXTENSIBLE format tag.
 pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// Audiokinetic Wwise Vorbis format tag.
@@ -52,6 +54,7 @@ impl RiffEndian {
 pub enum WemCodec {
     Pcm,
     ExtensiblePcm,
+    FloatPcm,
     Vorbis,
     ImaAdpcm,
     PtAdpcm,
@@ -66,6 +69,7 @@ impl WemCodec {
     pub const fn from_format_tag(format_tag: u16) -> Self {
         match format_tag {
             WAVE_FORMAT_PCM => Self::Pcm,
+            WAVE_FORMAT_IEEE_FLOAT => Self::FloatPcm,
             WAVE_FORMAT_EXTENSIBLE => Self::ExtensiblePcm,
             WWISE_FORMAT_VORBIS => Self::Vorbis,
             WWISE_FORMAT_IMA_ADPCM | WWISE_FORMAT_IMA_LEGACY => Self::ImaAdpcm,
@@ -86,6 +90,7 @@ impl WemCodec {
     pub const fn format_tag(self) -> u16 {
         match self {
             Self::Pcm => WAVE_FORMAT_PCM,
+            Self::FloatPcm => WAVE_FORMAT_IEEE_FLOAT,
             Self::ExtensiblePcm => WAVE_FORMAT_EXTENSIBLE,
             Self::Vorbis => WWISE_FORMAT_VORBIS,
             Self::ImaAdpcm => WWISE_FORMAT_IMA_ADPCM,

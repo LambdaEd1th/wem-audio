@@ -224,7 +224,7 @@ fn embedded_ogg_skips_voice_metadata_and_rejects_invalid_offsets_and_channels() 
 }
 
 #[test]
-fn pcmex_with_an_oversized_data_chunk_uses_the_embedded_opus_header() {
+fn pcmex_recognizes_embedded_opus_in_full_and_prefetched_payloads() {
     let mut raw = vec![];
     encode_wav_to_opus_wem(&pcm(48000, 1, 800)[..], Cursor::new(&mut raw)).unwrap();
     let mut ogg = vec![];
@@ -233,6 +233,14 @@ fn pcmex_with_an_oversized_data_chunk_uses_the_embedded_opus_header() {
         .decode_to_ogg(&mut ogg)
         .unwrap();
     let mut wrapped = wem(&fmt(0xfffe, 1, 40), &[], &ogg);
+    assert_eq!(
+        WemReader::new(Cursor::new(&wrapped))
+            .unwrap()
+            .metadata()
+            .codec,
+        WemCodec::OpusOgg
+    );
+    assert_eq!(to_wav(&wrapped), to_wav(&raw));
     let n = wrapped.len() - ogg.len();
     wrapped[n - 4..n].copy_from_slice(&(ogg.len() as u32 + 32).to_le_bytes());
     let reader = WemReader::new(Cursor::new(&wrapped)).unwrap();
@@ -284,4 +292,32 @@ fn decodes_independent_ambisonic_channels_and_rejects_unknown_mappings() {
     }
     fmt[35] = 2;
     assert!(OpusWemDecoder::new(Cursor::new(wem(&fmt, &[31, 0], &payload))).is_err());
+}
+
+#[test]
+fn switch_sample_clocks_agree_with_presentation_frames() {
+    for (rate, count) in [(48_000u32, 1800u32), (24_000, 900), (16_000, 600)] {
+        let mut header = fmt(0x3039, 1, 40);
+        header[4..8].copy_from_slice(&rate.to_le_bytes());
+        header[24..28].copy_from_slice(&count.to_le_bytes());
+        let packets = [0, 0, 0, 3, 0, 0, 0, 0, 0xf8, 0xff, 0xfe].repeat(2);
+        let raw = wem(&header, &[], &packets);
+        let info = wwise_wem::WemInfo::inspect(&raw).unwrap();
+        assert_eq!(info.header.sample_rate, rate);
+        assert_eq!(
+            (info.sample_rate(), info.samples, info.duration_ms()),
+            (48_000, Some(1800), Some(38))
+        );
+        assert_eq!(to_wav(&raw).len(), 1800);
+    }
+}
+
+#[test]
+fn a_complete_opus_stream_must_reach_its_declared_end() {
+    let mut raw = Vec::new();
+    encode_wav_to_opus_wem(&pcm(48000, 1, 12048)[..], Cursor::new(&mut raw)).unwrap();
+    raw[44..48].copy_from_slice(&48_000u32.to_le_bytes());
+    let open = || OpusWemDecoder::new(Cursor::new(&raw)).unwrap();
+    assert!(open().decode_to_ogg(Vec::new()).is_err());
+    assert!(open().decode_to_wav(Cursor::new(Vec::new())).is_err());
 }

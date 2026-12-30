@@ -1,40 +1,8 @@
 use super::{duration, layout::Header};
-use crate::{WemCodec, WemError, WemReader, WemResult};
+use crate::{WemCodec, WemError, WemReader, WemResult, container::region::Region};
 use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
 use ogg::PacketReader;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-
-/// An Ogg reader must stop at the end of the WEM data chunk.
-struct Region<'a, R> {
-    input: &'a mut R,
-    start: u64,
-    length: u64,
-    pos: u64,
-}
-
-impl<R: Read> Read for Region<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let limit = (buf.len() as u64).min(self.length - self.pos) as usize;
-        let n = self.input.read(&mut buf[..limit])?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl<R: Seek> Seek for Region<'_, R> {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let pos = match from {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
-            SeekFrom::End(n) => self.length.checked_add_signed(n),
-        }
-        .filter(|&p| p <= self.length)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-        self.input.seek(SeekFrom::Start(self.start + pos))?;
-        self.pos = pos;
-        Ok(pos)
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Ogg {
@@ -59,13 +27,7 @@ impl Ogg {
         input: &mut R,
         mut visit: impl FnMut(Vec<u8>, u64) -> WemResult<()>,
     ) -> WemResult<(Header, u64)> {
-        input.seek(SeekFrom::Start(self.start))?;
-        let mut reader = PacketReader::new(Region {
-            input,
-            start: self.start,
-            length: self.length,
-            pos: 0,
-        });
+        let mut reader = PacketReader::new(Region::new(input, self.start, self.length)?);
         let err = |e: ogg::OggReadError| WemError::ogg(e.to_string());
         let head = reader.read_packet_expected().map_err(err)?;
         let header = Header::from_ogg(&head.data)?;
@@ -127,6 +89,7 @@ pub(super) struct Raw {
     start: u64,
     sizes: Vec<u16>,
     switch: bool,
+    prefetch: bool,
 }
 
 impl Raw {
@@ -223,14 +186,14 @@ impl Raw {
                 "invalid Opus packet boundaries",
             ));
         }
-        // NX stores the original sample count at the original sample rate.
-        let end = (count != 0 && (!switch || meta.sample_rate == super::RATE))
-            .then_some(u64::from(count) + u64::from(header.skip));
+        let end =
+            (count != 0).then(|| meta.playback_frames(u64::from(count)) + u64::from(header.skip));
         Ok((
             Self {
                 start,
                 sizes,
                 switch,
+                prefetch: meta.is_prefetch(),
             },
             header,
             end,
@@ -241,19 +204,26 @@ impl Raw {
         &self,
         input: &mut R,
         end: Option<u64>,
-        mut visit: impl FnMut(Vec<u8>, u64, bool) -> WemResult<()>,
+        mut visit: impl FnMut(&mut Vec<u8>, u64, bool) -> WemResult<()>,
     ) -> WemResult<()> {
         input.seek(SeekFrom::Start(self.start))?;
         let mut total = 0_u64;
+        let mut packet = Vec::new();
         for (i, &size) in self.sizes.iter().enumerate() {
             if self.switch {
-                input.seek(SeekFrom::Current(8))?;
+                input.read_exact(&mut [0; 8])?;
             }
-            let mut packet = vec![0; usize::from(size)];
+            packet.resize(usize::from(size), 0);
             input.read_exact(&mut packet)?;
             total += u64::from(duration(&packet)?);
             let last = i + 1 == self.sizes.len() || end.is_some_and(|n| total >= n);
-            visit(packet, end.map_or(total, |n| total.min(n)), last)?;
+            if last && !self.prefetch && end.is_some_and(|n| n > total) {
+                return Err(WemError::invalid_chunk(
+                    "data",
+                    "Opus packets end before the declared sample count",
+                ));
+            }
+            visit(&mut packet, end.map_or(total, |n| total.min(n)), last)?;
             if last {
                 break;
             }

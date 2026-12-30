@@ -102,11 +102,17 @@ impl<R: Read + Seek> VorbisWemEncoder<R> {
                 .map_err(|_| WemError::size_overflow("Vorbis sample count"))?;
         }
 
-        let end = output.stream_position()?;
-        let data_size = u32::try_from(end - data_start)
+        let data_size = u32::try_from(output.stream_position()? - data_start)
             .map_err(|_| WemError::size_overflow("Vorbis WEM data chunk"))?;
+        if let Some(range) = sampler_loop(&comment.data).filter(|r| r.end <= total_samples) {
+            if data_size % 2 != 0 {
+                output.write_u8(0)?;
+            }
+            write_sampler_loop(output, range)?;
+        }
+        let end = output.stream_position()?;
         let riff_size = u32::try_from(
-            end.checked_sub(8)
+            end.checked_sub(riff_size_position + 4)
                 .ok_or_else(|| WemError::size_overflow("RIFF size"))?,
         )
         .map_err(|_| WemError::size_overflow("Vorbis WEM RIFF"))?;
@@ -211,6 +217,53 @@ fn write_audio_packet<W: Write>(output: &mut W, packet: &Packet) -> WemResult<()
     output.write_u16::<LittleEndian>(size)?;
     output.write_u32::<LittleEndian>(granule)?;
     output.write_all(&packet.data)?;
+    Ok(())
+}
+
+/// Vorbis uses an exclusive end. Ignore ambiguous or incomplete optional tags.
+fn sampler_loop(comment: &[u8]) -> Option<std::ops::Range<u32>> {
+    fn field<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (size, rest) = input.split_first_chunk::<4>()?;
+        let (value, tail) = rest.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+        *input = tail;
+        Some(value)
+    }
+    let mut input = comment.strip_prefix(b"\x03vorbis")?;
+    field(&mut input)?; // vendor
+    let (count, mut input) = input.split_first_chunk::<4>()?;
+    let (mut start, mut end) = (None, None);
+    for _ in 0..u32::from_le_bytes(*count) {
+        let tag = field(&mut input)?;
+        let Some((key, value)) = std::str::from_utf8(tag)
+            .ok()
+            .and_then(|s| s.split_once('='))
+        else {
+            continue;
+        };
+        let dst = if key.eq_ignore_ascii_case("LoopStart") {
+            &mut start
+        } else if key.eq_ignore_ascii_case("LoopEnd") {
+            &mut end
+        } else {
+            continue;
+        };
+        if dst.replace(value.parse::<u32>().ok()?).is_some() {
+            return None;
+        }
+    }
+    let range = start?..end?;
+    (!range.is_empty()).then_some(range)
+}
+
+fn write_sampler_loop(output: &mut impl Write, range: std::ops::Range<u32>) -> WemResult<()> {
+    // One forward smpl loop. Its stored end is inclusive.
+    let mut sampler = [0u8; 60];
+    sampler[28..32].copy_from_slice(&1u32.to_le_bytes());
+    sampler[44..48].copy_from_slice(&range.start.to_le_bytes());
+    sampler[48..52].copy_from_slice(&(range.end - 1).to_le_bytes());
+    output.write_all(b"smpl")?;
+    output.write_u32::<LittleEndian>(sampler.len() as u32)?;
+    output.write_all(&sampler)?;
     Ok(())
 }
 

@@ -30,10 +30,15 @@ fn create_pcm_wav() -> Vec<u8> {
     output.into_inner()
 }
 
-fn optional_sample(variable: &str) -> Option<PathBuf> {
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
+fn sample(variable: &str) -> PathBuf {
+    let path =
+        PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable}")));
+    assert!(
+        path.is_file(),
+        "{variable} points to a missing WEM: {}",
+        path.display()
+    );
+    path
 }
 
 #[test]
@@ -121,10 +126,9 @@ fn unsigned_8_bit_pcm_roundtrip_preserves_sample_values() {
 }
 
 #[test]
-fn decodes_real_wwise_vorbis_when_sample_is_configured() {
-    let Some(path) = optional_sample("WWISE_WEM_VORBIS_SAMPLE") else {
-        return;
-    };
+#[ignore = "requires WWISE_WEM_VORBIS_SAMPLE"]
+fn decodes_real_wwise_vorbis() {
+    let path = sample("WWISE_WEM_VORBIS_SAMPLE");
     let codebooks = CodebookLibrary::aotuv_603();
 
     let metadata = inspect_wem(&mut File::open(&path).unwrap()).unwrap();
@@ -164,10 +168,9 @@ fn decodes_real_wwise_vorbis_when_sample_is_configured() {
 }
 
 #[test]
-fn decodes_real_wwise_adpcm_when_sample_is_configured() {
-    let Some(path) = optional_sample("WWISE_WEM_ADPCM_SAMPLE") else {
-        return;
-    };
+#[ignore = "requires WWISE_WEM_ADPCM_SAMPLE"]
+fn decodes_real_wwise_adpcm() {
+    let path = sample("WWISE_WEM_ADPCM_SAMPLE");
     let metadata = inspect_wem(&mut File::open(&path).unwrap()).unwrap();
     assert!(matches!(
         metadata.codec,

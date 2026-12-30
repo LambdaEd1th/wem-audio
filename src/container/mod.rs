@@ -1,9 +1,14 @@
+mod info;
+pub(crate) mod mp4;
 mod reader;
+#[cfg(any(feature = "opus", feature = "transcode"))]
+pub(crate) mod region;
 mod types;
 
+pub use info::WemInfo;
 #[cfg(feature = "vorbis")]
 pub(crate) use reader::read_chunk_exact_from;
-pub use reader::{WemReader, inspect_wem};
+pub use reader::{WemReader, inspect_wem, is_ogg_opus};
 pub use types::*;
 
 /// AkChannelConfig for conventional speaker layouts, anonymous for other counts.

@@ -1,81 +1,54 @@
 use crate::container::{WemCodec, WemReader};
 use crate::error::{WemError, WemResult};
-#[cfg(feature = "transcode")]
-use std::io::SeekFrom;
 use std::io::{Read, Seek, Write};
-#[cfg(feature = "transcode")]
-use symphonia::core::codecs::audio::{AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
-#[cfg(feature = "transcode")]
-use symphonia::core::formats::FormatOptions;
-#[cfg(feature = "transcode")]
-use symphonia::core::formats::probe::Hint;
-#[cfg(feature = "transcode")]
-use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
-#[cfg(feature = "transcode")]
-use symphonia::core::meta::MetadataOptions;
 
 pub fn extract_wem_aac<R: Read + Seek, W: Write>(input: R, output: W) -> WemResult<()> {
-    let mut reader = WemReader::new(input)?;
-    if reader.metadata().codec != WemCodec::Aac {
-        return Err(WemError::UnsupportedCodec {
-            format_tag: reader.metadata().codec.format_tag(),
-        });
+    WemReader::new(input)?.extract_aac(output)
+}
+
+impl<R: Read + Seek> WemReader<R> {
+    /// Copy the available original AAC payload without demuxing or decoding.
+    pub fn extract_aac(&mut self, output: impl Write) -> WemResult<()> {
+        let reader = self;
+        if reader.metadata().codec != WemCodec::Aac {
+            return Err(WemError::UnsupportedCodec {
+                format_tag: reader.metadata().codec.format_tag(),
+            });
+        }
+        let data = reader
+            .chunks()
+            .data
+            .ok_or_else(|| WemError::missing_chunk("data"))?;
+        reader.copy_chunk_to(data, output)?;
+        Ok(())
     }
-    let data = reader
-        .chunks()
-        .data
-        .ok_or_else(|| WemError::missing_chunk("data"))?;
-    reader.copy_chunk_to(data, output)?;
-    Ok(())
 }
 
 #[cfg(feature = "transcode")]
-pub(crate) fn decode_aac_to_wav<R: Read + Seek + Send + Sync + 'static, W: Write + Seek>(
-    mut input: R,
+pub(crate) fn decode_aac_to_wav<R: Read + Seek + Send + Sync, W: Write + Seek>(
+    mut reader: WemReader<R>,
     output: W,
-    data_offset: u64,
-    data_size: u32,
-    channels: u16,
-    sample_rate: u32,
 ) -> WemResult<()> {
-    input.seek(SeekFrom::Start(data_offset))?;
+    use crate::container::{mp4::audio_span, region::Region};
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
 
-    let constrained_input = Box::new(ReadOnlySource::new(input.take(data_size as u64)));
-    let mss = MediaSourceStream::new(constrained_input, Default::default());
-
-    let mut hint = Hint::new();
-    hint.with_extension("aac");
-    hint.with_extension("m4a");
-
-    let mut format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|error| WemError::parse(format!("Symphonia probe error: {error}")))?;
-
-    let tracks = format.tracks();
-    let track = tracks
-        .iter()
-        .find(|t| {
-            t.codec_params
-                .as_ref()
-                .and_then(|p| p.audio())
-                .map(|a| a.codec != CODEC_ID_NULL_AUDIO)
-                .unwrap_or(false)
-        })
-        .ok_or_else(|| WemError::parse("No supported audio track found"))?;
-
+    let meta = reader.metadata().clone();
+    let timing = audio_span(reader.input_mut(), &meta);
+    let payload = Region::new(reader.into_inner(), meta.data_offset, meta.data_size)?;
+    // A BNK prefix can end inside mdat. In streaming mode the demuxer
+    // consumes the available complete packets instead of seeking past them.
+    let mut format = if meta.is_prefetch() {
+        super::open(
+            symphonia::core::io::ReadOnlySource::new(payload),
+            Some("m4a"),
+        )?
+    } else {
+        super::open(payload, Some("m4a"))?
+    };
+    let (track, track_audio) = super::aac_track(&*format)?;
     let track_id = track.id;
-
-    // Get audio params, filling in from WEM header if needed
-    let track_audio = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or_else(|| WemError::parse("No audio codec params"))?;
+    let channels = meta.channels;
+    let sample_rate = meta.sample_rate;
 
     let channels_count = track_audio
         .channels
@@ -98,20 +71,25 @@ pub(crate) fn decode_aac_to_wav<R: Read + Seek + Send + Sync + 'static, W: Write
         .make_audio_decoder(track_audio, &AudioDecoderOptions::default())
         .map_err(|error| WemError::parse(format!("Symphonia codec error: {error}")))?;
 
-    let spec = hound::WavSpec {
-        channels: channels_count,
-        sample_rate: sample_rate_val,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut wav_writer = hound::WavWriter::new(output, spec).map_err(WemError::Wav)?;
-
+    // MP4 edits are not applied by this demuxer. Use the container range
+    // only if it describes the current track and the backend has no trims.
+    let mut trim = timing.filter(|span| {
+        track.num_frames == Some(span.total)
+            && sample_rate == sample_rate_val
+            && track.delay.unwrap_or(0) == 0
+            && track.padding.unwrap_or(0) == 0
+    });
+    let mut wav_writer = crate::pcm::writer(output, channels_count, sample_rate_val, 0)?;
+    let mut position = 0_u64;
+    let mut written = 0_u64;
+    let channels = usize::from(channels_count);
+    let mut samples = Vec::<i16>::new();
     loop {
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
             Err(symphonia::core::errors::Error::IoError(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                if meta.is_prefetch() && error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
                 break;
             }
@@ -127,20 +105,39 @@ pub(crate) fn decode_aac_to_wav<R: Read + Seek + Send + Sync + 'static, W: Write
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
             Err(symphonia::core::errors::Error::IoError(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                if meta.is_prefetch() && error.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
                 break;
             }
             Err(error) => return Err(WemError::parse(format!("AAC decode error: {error}"))),
         };
-        let mut samples = Vec::<i16>::with_capacity(decoded.samples_interleaved());
+        if position == 0 && (packet.trim_start.get() != 0 || packet.trim_end.get() != 0) {
+            trim = None;
+        }
         decoded.copy_to_vec_interleaved(&mut samples);
-        for sample in samples {
-            wav_writer.write_sample(sample).map_err(WemError::Wav)?;
+        if !samples.len().is_multiple_of(channels) {
+            return Err(WemError::parse("incomplete AAC frame"));
+        }
+        let n = (samples.len() / channels) as u64;
+        let (start, stop) = match trim {
+            Some(t) => (
+                t.start.saturating_sub(position).min(n),
+                (t.start + t.frames).saturating_sub(position).min(n),
+            ),
+            None => (0, n),
+        };
+        position += n;
+        written += stop - start;
+        if written > u64::from(u32::MAX - 68) / (2 * channels as u64) {
+            return Err(WemError::size_overflow("decoded AAC WAV"));
+        }
+        for &sample in &samples[start as usize * channels..stop as usize * channels] {
+            wav_writer.write_sample(sample)?;
         }
     }
-
-    wav_writer.finalize().map_err(WemError::Wav)?;
-
+    if written == 0 || (!meta.is_prefetch() && trim.is_some_and(|span| written != span.frames)) {
+        return Err(WemError::invalid_chunk("data", "incomplete AAC stream"));
+    }
+    wav_writer.finalize()?;
     Ok(())
 }

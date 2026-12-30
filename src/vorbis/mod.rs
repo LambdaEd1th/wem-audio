@@ -1,3 +1,4 @@
+mod audio;
 mod codebook;
 mod decoder;
 mod embedded_codebooks;
