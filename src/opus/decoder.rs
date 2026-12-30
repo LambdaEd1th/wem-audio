@@ -112,7 +112,12 @@ impl<R: Read + Seek> OpusWemDecoder<R> {
         let mut writer = PacketWriter::new(output);
         let serial = u32::from_le_bytes(*b"WEMO");
         writer.write_packet(self.header.to_ogg(), serial, PacketWriteEndInfo::EndPage, 0)?;
-        let tags = b"OpusTags\x09\x00\x00\x00wem-audio\x00\x00\x00\x00".to_vec();
+        let vendor = env!("CARGO_PKG_NAME").as_bytes();
+        let mut tags = Vec::with_capacity(16 + vendor.len());
+        tags.extend_from_slice(b"OpusTags");
+        tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        tags.extend_from_slice(vendor);
+        tags.extend_from_slice(&0_u32.to_le_bytes()); // no user comments
         writer.write_packet(tags, serial, PacketWriteEndInfo::EndPage, 0)?;
         let skip = u64::from(self.header.skip);
         let mut write = |packet, granule, last| {

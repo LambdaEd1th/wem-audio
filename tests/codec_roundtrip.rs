@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::Cursor;
 use std::path::PathBuf;
-use wem_audio::{
+use wwise_wem::{
     CodebookLibrary, PcmWemEncoder, VorbisOptions, VorbisWemDecoder, VorbisWemEncoder, WemCodec,
     WemDecodeOptions, decode_wem_to_wav, inspect_wem,
 };
@@ -122,7 +122,7 @@ fn unsigned_8_bit_pcm_roundtrip_preserves_sample_values() {
 
 #[test]
 fn decodes_real_wwise_vorbis_when_sample_is_configured() {
-    let Some(path) = optional_sample("WEM_AUDIO_VORBIS_SAMPLE") else {
+    let Some(path) = optional_sample("WWISE_WEM_VORBIS_SAMPLE") else {
         return;
     };
     let codebooks = CodebookLibrary::aotuv_603();
@@ -165,7 +165,7 @@ fn decodes_real_wwise_vorbis_when_sample_is_configured() {
 
 #[test]
 fn decodes_real_wwise_adpcm_when_sample_is_configured() {
-    let Some(path) = optional_sample("WEM_AUDIO_ADPCM_SAMPLE") else {
+    let Some(path) = optional_sample("WWISE_WEM_ADPCM_SAMPLE") else {
         return;
     };
     let metadata = inspect_wem(&mut File::open(&path).unwrap()).unwrap();

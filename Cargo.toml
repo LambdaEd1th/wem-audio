@@ -1,5 +1,5 @@
 [package]
-name = "wem-audio"
+name = "wwise-wem"
 version = "0.1.1"
 edition = "2024"
 authors = ["ed1th"]
@@ -7,7 +7,7 @@ categories = ["encoding", "multimedia::audio"]
 keywords = ["wwise", "wem", "vorbis", "audio"]
 readme = "README.md"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/LambdaEd1th/wem-audio"
+repository = "https://github.com/LambdaEd1th/wwise-wem"
 description = "Pure Rust readers, writers, and converters for Audiokinetic Wwise WEM audio"
 
 [features]

@@ -1,7 +1,7 @@
 #![cfg(feature = "opus")]
 
 use std::io::Cursor;
-use wem_audio::{
+use wwise_wem::{
     OpusWemDecoder, WemCodec, WemReader, encode_ogg_opus_to_wem, encode_wav_to_opus_wem,
 };
 
@@ -86,6 +86,14 @@ fn opus_rewrap_preserves_ogg_bytes_and_does_not_reencode_packets() {
         .unwrap()
         .decode_to_ogg(&mut ogg)
         .unwrap();
+    let mut packets = ogg::PacketReader::new(Cursor::new(&ogg));
+    packets.read_packet_expected().unwrap(); // OpusHead
+    let tags = packets.read_packet_expected().unwrap().data;
+    assert_eq!(&tags[..8], b"OpusTags");
+    let len = u32::from_le_bytes(tags[8..12].try_into().unwrap()) as usize;
+    assert_eq!(&tags[12..12 + len], env!("CARGO_PKG_NAME").as_bytes());
+    assert_eq!(&tags[12 + len..], &[0; 4]);
+
     let mut embedded = vec![];
     encode_ogg_opus_to_wem(Cursor::new(&ogg), &mut embedded).unwrap();
     assert_eq!(

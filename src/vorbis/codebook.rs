@@ -16,7 +16,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use wem_audio::CodebookLibrary;
+//! use wwise_wem::CodebookLibrary;
 //!
 //! let codebooks = CodebookLibrary::standard();
 //!
@@ -25,7 +25,7 @@
 //!
 //! // Or load from a custom file
 //! let codebooks = CodebookLibrary::from_file("custom_codebooks.bin")?;
-//! # Ok::<(), wem_audio::WemError>(())
+//! # Ok::<(), wwise_wem::WemError>(())
 //! ```
 
 use crate::bit_stream::BitWriter;

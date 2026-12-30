@@ -1,11 +1,11 @@
-# wem-audio
+# wwise-wem
 
 A standalone Rust library for inspecting, decoding and writing Wwise WEM
 audio on desktop and WebAssembly.
 
 ```toml
 [dependencies]
-wem-audio = { git = "https://github.com/LambdaEd1th/wem-audio.git" }
+wwise-wem = { git = "https://github.com/LambdaEd1th/wwise-wem.git" }
 ```
 
 ## Conversions
@@ -25,12 +25,12 @@ Vorbis, select the embedded aoTuV 6.03 codebooks.
 
 ```rust,no_run
 use std::fs::File;
-use wem_audio::{CodebookLibrary, WemDecodeOptions, decode_wem_to_wav};
+use wwise_wem::{CodebookLibrary, WemDecodeOptions, decode_wem_to_wav};
 
 let options = WemDecodeOptions::new()
     .with_vorbis_codebooks(CodebookLibrary::aotuv_603());
 decode_wem_to_wav(File::open("audio.wem")?, File::create("audio.wav")?, &options)?;
-# Ok::<(), wem_audio::WemError>(())
+# Ok::<(), wwise_wem::WemError>(())
 ```
 
 ## Choosing an encoder
@@ -55,7 +55,7 @@ The default `transcode` feature enables all codecs and WAV decoding. Use
 `wav` (PCM and ADPCM encoding), `vorbis`, `opus` or `aac` individually.
 
 Run `cargo test --all-features`. To include local WEM samples, set
-`WEM_AUDIO_ADPCM_SAMPLE` and `WEM_AUDIO_VORBIS_SAMPLE` to their paths.
+`WWISE_WEM_ADPCM_SAMPLE` and `WWISE_WEM_VORBIS_SAMPLE` to their paths.
 
 ## License
 

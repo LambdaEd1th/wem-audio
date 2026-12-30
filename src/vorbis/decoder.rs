@@ -425,9 +425,9 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
     /// ```no_run
     /// use std::fs::File;
     /// use std::io::{BufReader, BufWriter};
-    /// use wem_audio::VorbisWemDecoder;
+    /// use wwise_wem::VorbisWemDecoder;
     ///
-    /// # fn main() -> Result<(), wem_audio::WemError> {
+    /// # fn main() -> Result<(), wwise_wem::WemError> {
     /// let input = BufReader::new(File::open("input.wem")?);
     /// let mut decoder = VorbisWemDecoder::new(input)?;
     ///
@@ -442,9 +442,9 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
     ///
     /// ```no_run
     /// use std::io::Cursor;
-    /// use wem_audio::VorbisWemDecoder;
+    /// use wwise_wem::VorbisWemDecoder;
     ///
-    /// # fn convert(wem_data: &[u8]) -> Result<Vec<u8>, wem_audio::WemError> {
+    /// # fn convert(wem_data: &[u8]) -> Result<Vec<u8>, wwise_wem::WemError> {
     /// let input = Cursor::new(wem_data);
     /// let mut decoder = VorbisWemDecoder::new(input)?;
     ///
@@ -780,8 +780,10 @@ impl<R: Read + Seek> VorbisWemDecoder<R> {
         let mut writer = BitWriter::new();
         self.write_vorbis_packet_header(&mut writer, 3);
 
-        let vendor = format!(
-            "converted from Audiokinetic Wwise by wem-audio {}",
+        let vendor = concat!(
+            "converted from Audiokinetic Wwise by ",
+            env!("CARGO_PKG_NAME"),
+            " ",
             env!("CARGO_PKG_VERSION")
         );
         writer.write_bits(vendor.len() as u32, 32);

@@ -1,7 +1,7 @@
 #![cfg(feature = "transcode")]
 
 use std::io::Cursor;
-use wem_audio::{
+use wwise_wem::{
     AdpcmFormat, AdpcmWemEncoder, WemCodec, WemDecodeOptions, WemResult, decode_wem_to_wav,
     inspect_wem,
 };
